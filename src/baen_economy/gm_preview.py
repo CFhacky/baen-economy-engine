@@ -88,11 +88,16 @@ def _source_tree(node, allowed, opening, *, require_actual=False):
             _source_tree(value, allowed, opening, require_actual=require_actual)
 
 
-def _evaluate(packet, allowed_sources, seed, gm_opening):
+def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
     _fields(packet, {"schema","materials","account_map","inventory_map","period_ends",
                      "source_receipts","approval","audit"},
-            {"biology","procurement","production"})
+            {"biology","procurement","production","joint","research_timeline"})
     need(packet["schema"] == SCHEMA, "unknown GM economy packet schema")
+    need(("research_timeline" not in packet and after_close is None) or
+         (packet.get("research_timeline") is True and callable(after_close)),
+         "research timeline requires the trusted GM checkpoint driver")
+    need("joint" not in packet or not ({"procurement","production"} & set(packet)),
+         "joint allocation cannot run alongside separate planners")
     need(type(allowed_sources) is dict and allowed_sources and packet["source_receipts"] == allowed_sources
          and all(isinstance(v,str) and re.fullmatch("[a-f0-9]{64}",v) for v in allowed_sources.values()),
          "GM economy prepared-source receipts mismatch")
@@ -156,7 +161,7 @@ def _evaluate(packet, allowed_sources, seed, gm_opening):
              "economy and GM research accounting overlap")
     # Agent-produced subplans are recomputed below, never trusted as alleged
     # receipts. Procurement is advisory: supplier commitments are not stock.
-    biology = procurement = production = None
+    biology = procurement = production = joint = None
     feed_keys=set()
     if "biology" in packet:
         from .biology_simulation import run_biology_simulation
@@ -174,8 +179,10 @@ def _evaluate(packet, allowed_sources, seed, gm_opening):
              "explicit cohort engine cannot run in parallel with autonomous biology")
         biology=run_biology_simulation(b)
         rules={row["species"]:row for row in b["species_rules"]}
-        feed_keys={(row["owner"],row["site"],rules[row["species"]]["diet"]["family"],
-                    rules[row["species"]]["diet"]["unit"]) for row in b["stock_policies"]}
+        feed_keys={(row["owner"],row["site"],diet["family"],diet["unit"])
+                   for row in b["stock_policies"]
+                   for rule in [rules[row["species"]]]
+                   for diet in (rule["diets"] if "diets" in rule else [rule["diet"]])}
         need(len(biology["periods"])==len(r["periods"]), "biology/materials horizon mismatch")
         for bp,mp in zip(biology["periods"],r["periods"]):
             need(bp["period"]==mp["period"],"biology/materials period mismatch")
@@ -242,7 +249,47 @@ def _evaluate(packet, allowed_sources, seed, gm_opening):
         production["plan_hash"]=proposed["result_hash"]
         production["constrained_materials_result_hash"]=proposed["materials_result"]["result_hash"]
         mp["events"] += proposed["events"]
-    result=run_materials(r)
+    if "joint" in packet:
+        from .economy_optimizer import plan_joint_period
+        j=packet["joint"]
+        _fields(j,{"production_candidates","production_demand","procurement_demands",
+                   "supplier_offers","controls","procurement_weights"},{"existing_orders","make_or_buy"})
+        need(len(r["periods"])==1 and not r.get("recurring") and not r["periods"][0]["events"],
+             "joint optimizer requires one empty period; no competing material operations")
+        proposed=plan_joint_period(r,j["production_candidates"],j["production_demand"],
+                     j["procurement_demands"],j["supplier_offers"],controls=j["controls"],
+                     procurement_weights=j["procurement_weights"],existing_orders=j.get("existing_orders",[]),
+                     make_or_buy=j.get("make_or_buy"))
+        procurement=proposed["procurement"]
+        joint={k:proposed[k] for k in ("planned_batches","solver","resource_audit","decision_queue","result_hash")}
+        if "make_or_buy_fulfillment" in proposed:joint["make_or_buy_fulfillment"]=proposed["make_or_buy_fulfillment"]
+        mp=r["periods"][0]
+        mp["events"]=proposed["events"]
+        mp["close"]["protected_operating"]=proposed["protected_operating"]
+    checkpoints=[]
+    if after_close is None:
+        result=run_materials(r)
+    else:
+        # A single in-memory materials run retains every lot/contract/receipt
+        # and opening authority. Projected closes are not relabelled as actual.
+        from .materials import _run
+        day_by_period={row["period"]:row["day"] for row in ends}
+        def checkpoint(period,state,financial):
+            accounts=_cash_accounts(state["cash"],m,state.get("customer_advance_escrow","0"))
+            view={"period":period,"day":day_by_period[period],"accounts":accounts,
+                  "inventory":_inventory(state["lots"],conv),
+                  "commercial_close_hash":canonical_hash({"period":period,"state":state,"financial":financial})}
+            final=after_close(deepcopy(view))
+            need(type(final) is dict and set(final)==set(accounts) and
+                 all(type(v) is int and 0<=v<=MAX_GM for v in final.values()),"invalid research checkpoint accounts")
+            need(all(final[m[k]]==accounts[m[k]] for k in ("operating","restricted","audit_hold","advance")),
+                 "research checkpoint changed commercial accounts")
+            checkpoints.append({**view,"post_research_accounts":dict(final)})
+            c=dict(state["cash"])
+            c["research"]=str(Decimal(final[m["research"]]+final[m["commitment"]])/100)
+            c["committed"]=str(Decimal(final[m["commitment"]])/100)
+            return c
+        result=_run(r,after_close=checkpoint)
     if biology is not None:
         # Autonomous population trajectories are computed from their own finite
         # feed stream. Other receipts/consumption/reservations must not silently
@@ -278,6 +325,11 @@ def _evaluate(packet, allowed_sources, seed, gm_opening):
             "biology_adjudication_required":bool(biology and any(p.get("requires_adjudication") for p in biology["periods"])),
             "cash_delta_minor":sum(ca.values())-sum(oa.values()),
             "canonical":False,"campaign_time_advanced":False,"postable":False,"writes":0}
+    if joint is not None:
+        report["joint"]=joint
+    if after_close is not None:
+        report["research_checkpoints"]=checkpoints
+        report["timeline_nonpostable"]=True
     report=json_safe(report)
     report["result_hash"]=canonical_hash(report)
     return report
@@ -287,3 +339,14 @@ def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening):
     """Return a projection for an authorized GM research phase, never canon."""
     with localcontext(Context(prec=64)):
         return _evaluate(packet,allowed_sources,seed,gm_opening)
+
+
+def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_close):
+    """Run explicitly opted-in chronological research using a trusted host hook.
+
+    Only plain checkpoint views cross the seam. The hook returns minor-unit
+    accounts; it cannot change commercial accounts or create funding. This
+    non-posting output is not a stand-alone materials-store replay request.
+    """
+    with localcontext(Context(prec=64)):
+        return _evaluate(packet,allowed_sources,seed,gm_opening,after_close)

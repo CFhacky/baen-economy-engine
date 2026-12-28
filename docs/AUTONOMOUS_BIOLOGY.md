@@ -160,20 +160,168 @@ A five-period synthetic CLI fixture starts with four adults and 100 kg feed
 This verifies the life-cycle/debit implementation; no figure describes the
 campaign.
 
+## Extended husbandry, optional rules
+
+All refinements are opt-in, source-bound, and compatible with the original
+request/result schemas. The original synthetic example retains exactly the
+same serialized output and hash as before these additions.
+
+Run the extended example and black-box acceptance suite:
+
+```sh
+PYTHONPATH=src python -m baen_economy.biology_simulation \
+    fixtures/biology/autonomous-refined-synthetic.json --output refined-preview.json
+PYTHONPATH=src:tests python -m unittest test_biology_simulation test_biology_refinements -v
+```
+
+The six-period synthetic example closes at 4, 4, 6, 6, 8, and 8 heads. It
+demonstrates one quarantine-blocked delivery, an independently authorized
+release, individual offspring, a recurring breeding window, recovery time,
+age-dependent collection, two separate finite dietary resources and an
+explicit expired-feed discard. It is not a new campaign state or an
+interpretation of any particular farm.
+
+### Nutrition
+
+A species may provide either the original singular `diet` object, or
+`diets`, a nonempty list of up to 32 uniquely identified required components:
+
+```json
+{
+  "diets": [
+    {"family": "food", "unit": "kg", "eligible_grades": ["G2"],
+     "per_head": {"egg": "0", "juvenile": "1", "adult": "2"},
+     "source": "<typed dated evidence>"},
+    {"family": "water", "unit": "litre", "eligible_grades": ["G2"],
+     "per_head": {"egg": "0", "juvenile": ".5", "adult": "1"},
+     "source": "<typed dated evidence>"}
+  ]
+}
+```
+
+The source placeholder in this illustrative fragment is not a valid
+source object; consult the complete executable fixture.
+
+All components are required, never substitutable. Each is consumed in the
+same existing reserve/pregnancy/stable-cohort care order. For a cohort
+segment, its fully-fed count is the minimum fully-fed prefix across
+components; partial rations are still consumed, so supplying sufficient
+food cannot hide missing water. This is a deterministic ration-priority
+policy rather than nutritional optimization or a model of individual
+digestion. Multi-component `feed` entries contain `components`, each with
+its own unit, required, consumed, shortage and component-fully-fed count,
+and a single segment-level fully-fed and loss count. Legacy entries retain
+their original flat shape. `feed_totals` still aggregates by exact
+owner/site/family/unit and is not changed to mix incompatible units.
+Material consumption and arrival receipts remain separately reconciled by
+the existing materials engine.
+
+Supply qualified disposable feed expiration records as
+`opening_feed_expiries: [{lot_id, expiry_period, source}]` for explicit
+opening lots, and `periods[n].feed_expiries` for new arrivals in that same
+period. The date is the **first unusable period**, not the lot's source date
+or an inferred manufacture date. Expired unreserved supply is discarded
+before feeding, using a unique projected material `discard` event.
+Existing reservations cannot be removed by this preview; their expiry is
+a visible `expired_reserved_feed` adjudication exception. Each affected
+close carries the dated expiry metadata and `expiry_exceptions`.
+Undated lots are not implicitly assigned a shelf life. The caller must
+provide dates from actual inventory/operating records to assess spoilage.
+
+### Named individuals and breeding
+
+Opening cohorts can optionally specify `individual_id` (unique with
+`count: 1`) and `parent_individual_ids` (zero to two known distinct parent
+IDs). These identities survive hatching and maturation, even as the
+stage-specific cohort ID changes. Species reproduction rule
+`offspring_tracking: "individual"` generates individual newborn or egg
+records with stable identities and known parent IDs from the mating
+record. Existing grouped offspring behavior is the default. Large
+individual simulations are bounded by the existing 10,000 active-group
+limit; use cohort tracking when aggregate headcount is all that matters.
+
+`reproduction.require_known_unrelated_individuals: true` requires both
+selected breeders to have individual IDs and two known parents. It blocks
+known parent-child and sibling pairings (including half-siblings), and
+blocks candidates with incomplete pedigree rather than inferring unrelated
+status. This is only an immediate-family guard, not a genetic relatedness
+coefficient or a complete genealogy search.
+
+The species may provide source-defined
+`lineage_traits: [{lineage, traits: {trait_id: marker}, source}]` where
+markers are explicit labels (e.g. a declared phenotype class). The profile
+is carried into each matching cohort or individual; offspring lineage
+still derives only from the authorized cross. A site stock policy may
+supply an ordered `preferred_offspring_lineages` list, restricted to
+lineages produced by permitted pairings. Available compatible males
+producing these lineages are considered before other compatible males
+within the same site. Preferences do not supersede a quarantine, reserve,
+capacity or pedigree condition and do not invent a new mating permission.
+
+The optional source-backed
+`reproduction.season: {cycle_periods, origin_period, mating_offsets, source}`
+restricts conception to integer offsets modulo the stated cycle.
+`origin_period` must be at or before the opening. Existing gestations
+complete on their normal schedule when site and care conditions permit;
+the seasonal rule does not erase or suspend them.
+
+### Acute illness, quarantine and recovery
+
+The optional per-species `acute_diseases` list defines each named disease
+with `id`, `course: "acute_in_period"`, `source`,
+`quarantine_required`, and explicit `infection_rates` and
+`case_fatality_rates` for each life stage. A period can expose a qualified
+site/species via `disease_exposures: [{owner, site, species, disease, source}]`.
+An exposure must be explicit; the engine does not invent outbreaks or
+assume exposure based on population size. If required, the same period
+must specify an active site hold. The hold still requires independent
+assay and authorization to release in a later period.
+
+After ordinary feeding and mortality, the engine applies the supplied
+infection and conditional fatality rates to surviving fed and underfed
+segments using separately recorded deterministic rate-rounding draws.
+The modeled acute course resolves within the period: surviving infected
+heads are recorded as recovered. Disease deaths reduce live, reserved and
+pregnant headcounts exactly once and are visible in `acute_disease` events.
+Additional concurrent acute exposures are resolved in stable site/disease
+order against remaining survivors. No chronic carriers, spread between
+sites, incubation duration, disease transmission, immunity, medical
+treatments or disease cost are inferred.
+
+Renewable actions may supply `cooldown_periods` (integer interval from a
+collection to the next eligible one). Opening adult groups then require
+an explicit `last_collections` map of action IDs to last collection
+periods, with an empty map meaning there is no known previous collection
+requiring recovery. Newly matured adults begin with no collection history.
+For a cohort, partial collection conservatively rests the entire group;
+individual tracking gives per-head recovery. Separate actions have
+separate clocks. No cooldown is permitted for terminal recovery. A harvest
+output may also provide `adult_age_yields`, dated/sourced bands
+`{min_adult_periods, per_head, source}`; the highest applicable threshold
+replaces its base per-head yield. This defines the quantity of a sourced
+output, not a guessed growth curve or saleable grade.
+
+All new static rules and opening records use the same actual-opening
+evidence restrictions as the original model. Period-dependent exposures,
+receipts and expiry records are prospective and generate only projected
+events. No source inputs authorize a canonical posting.
+
 ## Model boundaries
 
 - Forecast only. Does not create campaign species, rates, pedigree, actual
   site census, material qualification, research progress or canonical status.
-- A cohort model is not an individual genetic simulation. The source assigns
-  allowable lineages; no incest avoidance, inheritance or mutation rules are
-  guessed. Species procedures with different seasonal windows, postpartum
-  intervals, disease, nutritional mixtures, feed shelf-life, meat processing,
-  facility staffing, or independent animal-level random variation need
-  additional sourced rules or explicitly controlled periods before forecasting.
-- One exact feed family and unit per species; multiple species may compete for
-  the same qualified finite feed lots. Different site/species capacity policies
-  are independent; a shared physical pen across multiple species requires an
-  already allocated capacity split by the caller.
+- Optional individual tracking, known immediate-family guards and
+  source-declared lineage phenotypes are not a probabilistic allele,
+  mutation, fertility-trait or distant kinship model. No genetics is
+  inferred from an unsourced species description.
+- No arbitrary diet substitution or nutrient-level formulation, chronic
+  disease/transmission, postpartum interval, veterinary treatments,
+  automated capacity expansion, broad storage-process spoilage or meat
+  processing model. Expiry operates on explicitly dated feed only.
+- Multiple required feed families and units may compete for qualified
+  finite lots; no units are combined. Different site/species capacity
+  policies remain independent; a shared physical pen across multiple
+  species requires an already allocated capacity split by the caller.
 - Feed/harvest operating labor and procurement prices are not guessed from
   biology. The materials and procurement modules account for explicit expenses.
 - No Notion, cloud, source connector, financial posting or campaign-clock calls.

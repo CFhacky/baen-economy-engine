@@ -27,9 +27,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: ${{ matrix.python-version == '3.12' && 'pip' || '' }}
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Install actual pinned property-test product
+        run: python -m pip install hypothesis==6.179.0
       - name: Install pinned Mesa and SciPy products on Python 3.12
         if: matrix.python-version == '3.12'
         run: |
@@ -59,6 +65,8 @@ jobs:
           import baen_economy.food_cli
           import baen_economy.whole_economy_cli
           import baen_economy.empire_cli
+          import hypothesis
+          assert hypothesis.__version__ == "6.179.0"
           if sys.version_info >= (3, 12):
               import scipy
               import importlib.metadata
@@ -69,6 +77,20 @@ jobs:
               assert importlib.metadata.version("beancount") == "3.2.3"
           print("standalone import surface OK")
           PY
+      - name: Record synthetic materials journal benchmark
+        if: matrix.python-version == '3.12'
+        env:
+          PYTHONPATH: src
+        shell: bash
+        run: |
+          mkdir -p reports
+          python tools/benchmark_materials_store.py --periods 12 --receipts 4 --repeats 3 | tee reports/materials-performance.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.python-version == '3.12'
+        with:
+          name: synthetic-materials-performance
+          path: reports/materials-performance.json
+          if-no-files-found: error
 
   sandbox-products-e2e:
     runs-on: ubuntu-latest
@@ -77,6 +99,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -88,11 +114,40 @@ jobs:
       - name: Install product build/runtime dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ant build-essential cmake mold openttd-opengfx openttd-opensfx openttd-openmsx
+          sudo apt-get install -y -qq ant build-essential cmake mold ccache openttd-opengfx openttd-opensfx openttd-openmsx
           python -m pip install --upgrade pip
           python -m pip install -e '.[mesa]'
+      # Cache dependency downloads and compiler objects, never completed
+      # checkout trees, prepared binaries, reports or product test results.
+      # The actual pinned sources and adapter patches are rebuilt and exercised
+      # on every run. No restore fallback across compiler or patch identities.
+      - name: Record build cache identity
+        id: build-cache
+        shell: bash
+        run: |
+          rust_identity=$( { rustc -Vv; cat /etc/os-release; } | sha256sum | cut -d ' ' -f1 )
+          cpp_identity=$( { c++ --version; cmake --version; ccache --version; cat /etc/os-release; } | sha256sum | cut -d ' ' -f1 )
+          echo "rust_identity=$rust_identity" >> "$GITHUB_OUTPUT"
+          echo "cpp_identity=$cpp_identity" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: baen-cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.build-cache.outputs.rust_identity }}-${{ hashFiles('tools/prepare_veloren_product.py') }}
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/baen-ccache
+          key: baen-openttd-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.build-cache.outputs.cpp_identity }}-${{ hashFiles('tools/prepare_openttd_product.py') }}
       - name: Execute synthetic all-products sandbox
         shell: bash
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/baen-ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 1G
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
           mkdir -p reports
           baen-empire sandbox \
@@ -113,6 +168,11 @@ jobs:
             grep -Fq -- "- $check: **PASS**" reports/Empire-E2E-Preview.md
           done
           grep -Fq "Notion writes: **0**. Canonical ledger postings: **0**. Campaign time advanced: **NO**." reports/Empire-E2E-Preview.md
+      - name: Report compiler cache statistics
+        if: always()
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/baen-ccache
+        run: ccache --show-stats
       - name: Execute deferred product-specific regression tests
         env:
           PYTHONPATH: src:tests
@@ -145,6 +205,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

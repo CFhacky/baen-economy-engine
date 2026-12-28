@@ -71,7 +71,7 @@ def _check_plan(plan):
          "invalid or drifted procurement plan")
 
 
-def _plan(request, demands, supplier_offers, controls, existing_orders):
+def _plan(request, demands, supplier_offers, controls, existing_orders, *, _model_only=False, _allocation=None):
     need(request.get("schema") == SCHEMA and request.get("mode") == "preview",
          "procurement requires a materials preview request")
     opening = integer(request["opening_period"], "opening period")
@@ -197,6 +197,30 @@ def _plan(request, demands, supplier_offers, controls, existing_orders):
                              "arrival":arrival,"roll":roll,"reason":
                              ("approval_required" if not approved else "expired" if expiry < period
                               else "below_minimum_supply" if capacity < minimum else None)})
+    # Reuse the same vetted source rows and negotiation outcomes for the joint
+    # optimizer. Internal-only handoff; the final plan is still reconciled via
+    # this allocator, and independently against materials.
+    if _model_only:
+        return dict(reqs=reqs, quote_states=quote_states, lots=lots,
+                    available=available, old_by_demand=old_by_demand,
+                    available_budget=available_budget, existing_total=existing_total,
+                    hold=hold, floor=floor, order_limit=order_limit,
+                    period=period)
+    chosen_stock, chosen_quotes = ({}, {}) if _allocation is None else (
+        dict(_allocation[0]), dict(_allocation[1]))
+    # Indexing keeps the same priority/tie order and old hashes, while avoiding
+    # scans across unrelated lots, quotes and previously proposed suppliers.
+    lots_by_product = {}
+    for lot in lots:
+        if not lot.living and lot.release in {"C0","C1","C2"}:
+            identity = tuple(getattr(lot,k) for k in PRODUCT_FIELDS)
+            lots_by_product.setdefault(identity, []).append(lot)
+    quotes_by_product = {}
+    for q in quote_states:
+        quotes_by_product.setdefault(q["product"], []).append(q)
+    for matches in quotes_by_product.values():
+        matches.sort(key=lambda q:(q["price"],q["arrival"],q["raw"]["id"]))
+    vendor_totals = {}
     allocations = []
     proposals = []
     balance = []
@@ -208,14 +232,16 @@ def _plan(request, demands, supplier_offers, controls, existing_orders):
         product = d["_product"]
         remaining = d["_quantity"]
         stock = ZERO
-        for lot in lots:
-            identity = tuple(getattr(lot,k) for k in PRODUCT_FIELDS)
-            if identity != product or lot.living or lot.release not in {"C0","C1","C2"}:
-                continue
+        for lot in lots_by_product.get(product, ()):
             if available[lot.id] == ZERO or remaining == ZERO:
                 continue
+            take = (min(available[lot.id], remaining) if _allocation is None
+                    else chosen_stock.pop((did, lot.id), ZERO))
+            if not take:
+                continue
+            need(ZERO < take <= min(available[lot.id],remaining),
+                 "joint allocation exceeds exact stock or demand")
             _actual(lot.source, opening)
-            take = min(available[lot.id], remaining)
             available[lot.id] -= take
             stock += take
             remaining -= take
@@ -229,9 +255,9 @@ def _plan(request, demands, supplier_offers, controls, existing_orders):
             else: late += matched
         proposed = ZERO
         reasons = set()
-        matches = [q for q in quote_states if q["product"] == product]
+        matches = quotes_by_product.get(product, ())
         if remaining and not matches: reasons.add("no_qualified_quote")
-        for q in sorted(matches, key=lambda s:(s["price"],s["arrival"],s["raw"]["id"])):
+        for q in matches:
             if remaining == ZERO: break
             offer = q["raw"]
             if not q["usable"]:
@@ -252,12 +278,21 @@ def _plan(request, demands, supplier_offers, controls, existing_orders):
             need(value <= budget_left and value <= order_limit, "purchase exceeds delegated funding")
             # A supplier/period's full spend must also comply with per-contract
             # ceiling; otherwise splitting across demand IDs circumvents it.
-            vendor_total = sum((p["value"] for p in proposals if p["supplier"] == q["supplier"]), ZERO)
+            vendor_total = vendor_totals.get(q["supplier"], ZERO)
             if value+vendor_total > order_limit:
                 if price: qty = min(qty,(order_limit-vendor_total)//(price*inc)*inc)
                 if qty < q["minimum"]:
                     reasons.add("supplier_delegation_ceiling"); continue
                 value = money(str(qty*price), "supplier aggregate commitment")
+            if _allocation is not None:
+                selected = chosen_quotes.pop((did, offer["id"]), ZERO)
+                if not selected:
+                    continue
+                need(q["minimum"] <= selected <= qty and selected % inc == ZERO,
+                     "joint allocation exceeds exact quote bounds")
+                qty = selected
+                value = money(str(qty*price), "joint proposed committed cost")
+            vendor_totals[q["supplier"]] = vendor_total+value
             q["available"] -= qty
             budget_left -= value
             remaining -= qty
@@ -271,11 +306,15 @@ def _plan(request, demands, supplier_offers, controls, existing_orders):
                               source=offer["source"], quote_reference=offer["quote_reference"],
                               authorization=d.get("authorization"), delegation_authority=controls["delegation_authority"]))
         need(stock+timely+late+proposed+remaining == d["_quantity"], "requisition conservation failed")
+        if _allocation is not None and remaining:
+            reasons.add("joint_resource_allocation")
         balance.append({"demand_id":did,"unit":d["unit"],"requested":d["_quantity"],
                         "stock_allocated":stock,"timely_inbound":timely,"late_or_overdue_inbound":late,
                         "excess_existing_order":excess,"proposed_inbound":proposed,
                         "uncovered":remaining,"on_time_shortage":remaining+late,
                         "unfilled_reasons":sorted(reasons) if remaining else []})
+    need(not chosen_stock and not chosen_quotes,
+         "joint allocation contains infeasible or unused selection")
     new_commit = available_budget-budget_left
     need(new_commit == sum((p["value"] for p in proposals),ZERO), "procurement cash conservation failed")
     reservations = [{"lot_id":lot.id,"opening_reserved":lot.reserved,
@@ -298,7 +337,8 @@ def _plan(request, demands, supplier_offers, controls, existing_orders):
                                   "authorized_new_budget":budget,"available_new_budget":available_budget,
                                   "proposed_commitments":new_commit,"uncommitted_new_budget":budget_left,
                                   "restricted_and_research_used":ZERO},
-                       "canonical_writes":0,"placed_orders":0,"ledger_postable":False})
+                       "canonical_writes":0,"placed_orders":0,"ledger_postable":False,
+                       **({} if _allocation is None else {"allocation_strategy":"joint_integer_optimizer"})})
 
 
 def plan_procurement(materials_request, demands, supplier_offers, *, controls, existing_orders=()):

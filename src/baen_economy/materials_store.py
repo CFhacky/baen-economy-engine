@@ -2,9 +2,10 @@
 
 The store is append-only, with one frozen opening, mode, scope, policy and
 recurrence definition. Each append names the trusted prior close and supplies
-only new periods. The cumulative request is revalidated using the original
-calculator; existing period states and resolved dice must be byte-equivalent
-before a new version commits. This extends the calculator's duplicate receipt,
+only new periods. The original calculator replays the full cumulative request
+once under the same transaction. Every stored historical request and result
+must then match the exact canonical prefix of that replay before a new
+version commits. This extends the calculator's duplicate receipt,
 finite recovery and contract identity checks across separate invocations.
 
 No canonical approval, posting, Notion mutation or campaign advance is exposed.
@@ -13,9 +14,11 @@ A hash detects accidental changes; it is not a signature of source authority.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -70,6 +73,7 @@ def _need(ok: bool, message: str) -> None:
         raise MaterialsStoreError(message)
 
 
+@lru_cache(maxsize=1)
 def _schema_objects() -> dict[tuple[str, str], str]:
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript(SCHEMA)
@@ -112,59 +116,127 @@ def _close(result: dict[str, Any]) -> str:
     return result["periods"][-1]["state_hash"]
 
 
-def _prefix_matches(old_request, old_result, request, result):
-    n = len(old_request["periods"])
-    _need(len(request["periods"]) > n, "append must add one or more future periods")
-    _need(canonical_dumps(_opening(old_request)) == canonical_dumps(_opening(request)),
-          "opening source, policy, mode, seed or recurrence definition changed")
-    _need(canonical_dumps(request["periods"][:n]) == canonical_dumps(old_request["periods"]),
-          "historical request prefix changed")
-    _need(result["periods"][:n] == old_result["periods"],
-          "historical period receipts changed")
-    prior_rolls = [r for r in result["rolls"] if r["period"] <= old_result["periods"][-1]["period"]]
-    _need(prior_rolls == old_result["rolls"], "historical roll receipts changed")
+def _digest(serialized: str) -> str:
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _validate_result(request, result):
-    _need(result == run_materials(request), "persisted result does not reproduce from frozen request")
-    _need(result["request_hash"] == canonical_hash(request), "request hash mismatch")
-    _need(result["result_hash"] == canonical_hash({k:v for k,v in result.items() if k != "result_hash"}),
-          "result hash mismatch")
-    _need(not result["canonical"] and not result["campaign_time_advanced"]
-          and not result["ledger"]["postable"] and not result["notion"]["write_attempted"],
-          "canonical or writeable result cannot be stored")
+def _calculated_dumps(value: dict) -> str:
+    """Serialize only a tree already normalized by run_materials.
+
+    The calculator emits JSON-safe data and its own content hash. Avoid the
+    repeated recursive normalization of historical result prefixes; the
+    output encoding is exactly operator_codec.canonical_dumps for that tree.
+    Never apply this shortcut to a caller's unvalidated request.
+    """
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False)
 
 
-def _verify(db: sqlite3.Connection) -> tuple[dict, dict, int]:
+def _request_from_json(raw: str) -> dict:
+    try:
+        request = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise MaterialsStoreError("stored request JSON malformed") from exc
+    _need(isinstance(request, dict) and isinstance(request.get("periods"), list),
+          "stored request malformed")
+    _need(1 <= len(request["periods"]) <= 120, "invalid stored period count")
+    return request
+
+
+def _replayed_prefix(replayed: dict, request_hash: str, periods: int,
+                     roll_count: int) -> dict:
+    """Reconstruct the exact historic output from the validated current run.
+
+    The materials-result/1 contract is prefix-stable: period receipts,
+    including their state hashes and contract entries, are independent of
+    the final planning horizon; dice coordinates depend only on the event.
+    The optional registry_coverage depends solely on the frozen opening
+    registry. Only request hash, result hash, periods and rolls vary with
+    the prefix. Reject a changed result contract rather than assuming new
+    fields would also be prefix-stable.
+    """
+    fixed_keys = {"schema", "mode", "scope", "canonical", "campaign_time_advanced",
+                  "ledger", "notion"}
+    all_keys = fixed_keys | {"request_hash", "result_hash", "periods", "rolls"}
+    _need(replayed["schema"] == "tnp.economy.materials-result/1"
+          and set(replayed) in (all_keys, all_keys | {"registry_coverage"}),
+          "unsupported materials result prefix contract")
+    if periods == len(replayed["periods"]):
+        _need(replayed["request_hash"] == request_hash
+              and len(replayed["rolls"]) == roll_count, "replayed head mismatch")
+        return replayed
+    expected = {k: replayed[k] for k in fixed_keys}
+    if "registry_coverage" in replayed:
+        expected["registry_coverage"] = replayed["registry_coverage"]
+    expected.update(request_hash=request_hash, periods=replayed["periods"][:periods],
+                    rolls=replayed["rolls"][:roll_count])
+    expected["result_hash"] = _digest(_calculated_dumps(expected))
+    return expected
+
+
+def _verify(db: sqlite3.Connection, *, expected_close: str | None = None,
+            expected_result_hash: str | None = None,
+            future_periods: list[dict] | None = None) -> tuple[dict, dict, int, str]:
+    """Verify all immutable rows against a single deterministic full replay.
+
+    A pre-existing cached close or a database-local hash is never accepted
+    as proof of past computation. For an append the one replay includes the
+    proposed extension, but nothing is inserted until all existing rows
+    reproduce exactly. Duplicate-identity checks still span all periods.
+    """
     meta = db.execute("SELECT singleton,version,kind,opening_hash FROM metadata").fetchall()
     _need(len(meta)==1 and meta[0][:3]==(1,1,"materials_preview_replay"),
           "materials store identity missing or malformed")
     opening_hash = meta[0][3]
-    previous_request = previous_result = None
-    count = 0
+    head = db.execute("SELECT seq,close_hash,request_json,result_hash FROM versions "
+                      "ORDER BY seq DESC LIMIT 1").fetchone()
+    _need(head is not None, "materials store has no committed opening")
+    _need(expected_close is None or expected_close == head[1],
+          "stale or wrong expected close hash")
+    _need(expected_result_hash is None or expected_result_hash == head[3],
+          "stale or wrong expected result hash")
+    head_request = _request_from_json(head[2])
+    _need(canonical_hash(_opening(head_request)) == opening_hash, "frozen opening changed")
+    stored_periods = len(head_request["periods"])
+    request = head_request if future_periods is None else dict(
+        head_request, periods=[*head_request["periods"], *future_periods])
+    replayed = run_materials(request)
+    _need(replayed["request_hash"] == canonical_hash(request), "replayed request hash mismatch")
+    _need(replayed["result_hash"] == _digest(_calculated_dumps({
+          k: v for k, v in replayed.items() if k != "result_hash"})),
+          "replayed result hash mismatch")
+    _need(not replayed["canonical"] and not replayed["campaign_time_advanced"]
+          and not replayed["ledger"]["postable"] and not replayed["notion"]["write_attempted"],
+          "canonical or writeable result cannot be stored")
+    previous_close = None
+    previous_periods = count = roll_count = 0
     for row in db.execute("SELECT seq,parent_close,close_hash,request_json,request_hash,"
                           " result_json,result_hash FROM versions ORDER BY seq"):
         seq, parent, close, request_json, request_hash, result_json, result_hash = row
         count += 1
-        try:
-            request, result = json.loads(request_json), json.loads(result_json)
-        except ValueError as exc:
-            raise MaterialsStoreError("stored JSON malformed") from exc
         _need(seq == count, "missing or reordered version")
-        _need(parent == (_close(previous_result) if previous_result else None),
-              "stored version parent close changed")
-        _need(canonical_dumps(request) == request_json and canonical_hash(request) == request_hash,
-              "stored request hash or serialization changed")
-        _need(canonical_dumps(result) == result_json and result["result_hash"] == result_hash,
-              "stored result hash or serialization changed")
-        _need(canonical_hash(_opening(request)) == opening_hash, "frozen opening changed")
-        _validate_result(request, result)
-        _need(_close(result) == close, "stored close hash changed")
-        if previous_result is not None:
-            _prefix_matches(previous_request, previous_result, request, result)
-        previous_request, previous_result = request, result
-    _need(count > 0, "materials store has no committed opening")
-    return previous_request, previous_result, count
+        _need(parent == previous_close, "stored version parent close changed")
+        historic = _request_from_json(request_json)
+        periods = len(historic["periods"])
+        _need(previous_periods < periods <= stored_periods,
+              "historical period count changed or reordered")
+        expected_request = dict(head_request, periods=head_request["periods"][:periods])
+        expected_json = canonical_dumps(expected_request)
+        _need(expected_json == request_json and _digest(expected_json) == request_hash,
+              "stored request hash or historical prefix/serialization changed")
+        end = replayed["periods"][periods-1]["period"]
+        while (roll_count < len(replayed["rolls"])
+               and replayed["rolls"][roll_count]["period"] <= end):
+            roll_count += 1
+        expected_result = _replayed_prefix(replayed, request_hash, periods, roll_count)
+        _need(_calculated_dumps(expected_result) == result_json
+              and expected_result["result_hash"] == result_hash,
+              "persisted result does not reproduce from frozen request (result hash or serialization changed)")
+        _need(_close(expected_result) == close, "stored close hash changed")
+        previous_periods, previous_close = periods, close
+    _need(count == head[0] and previous_periods == stored_periods
+          and previous_close == head[1], "stored head changed")
+    return request, replayed, count, previous_close
 
 
 def _insert(db, seq, parent, request, result):
@@ -199,31 +271,36 @@ def initialize(path: Path | str, request: dict[str, Any]) -> dict:
     return result
 
 
-def verify(path: Path | str, expected_close: str | None = None) -> dict:
-    """Revalidate every version, optionally enforcing an externally trusted head."""
+def verify(path: Path | str, expected_close: str | None = None, *,
+           expected_result_hash: str | None = None) -> dict:
+    """Audit every version, optionally enforcing externally retained head hashes.
+
+    The result hash additionally binds the full request, including frozen
+    policy and provenance that may not change the physical close. Neither
+    optional expected hash replaces the deterministic integrity audit.
+    """
     db = _connect(Path(path))
     try:
         db.execute("BEGIN")
-        _, result, _ = _verify(db)
-        if expected_close is not None:
-            _need(expected_close == _close(result), "stale or wrong expected close hash")
+        _, result, _, _ = _verify(db, expected_close=expected_close,
+                                 expected_result_hash=expected_result_hash)
         return result
     finally:
         db.close()
 
 
-def append(path: Path | str, expected_close: str, periods: list[dict]) -> dict:
+def append(path: Path | str, expected_close: str, periods: list[dict], *,
+           expected_result_hash: str | None = None) -> dict:
     """Continue a committed close without accepting duplicate or historical receipts."""
     _need(isinstance(periods, list) and bool(periods), "append requires new periods")
     db = _connect(Path(path))
     try:
         db.execute("BEGIN IMMEDIATE")
-        old_request, old_result, seq = _verify(db)
-        _need(expected_close == _close(old_result), "stale or wrong expected close hash")
-        request = dict(old_request, periods=[*old_request["periods"], *periods])
-        result = run_materials(request)
-        _prefix_matches(old_request, old_result, request, result)
-        _insert(db,seq+1,_close(old_result),request,result)
+        _need(isinstance(expected_close, str), "expected close hash required")
+        request, result, seq, previous_close = _verify(
+            db, expected_close=expected_close, expected_result_hash=expected_result_hash,
+            future_periods=periods)
+        _insert(db,seq+1,previous_close,request,result)
         db.execute("COMMIT")
         return result
     finally:
@@ -240,17 +317,22 @@ def main() -> int:
     add.add_argument("store", type=Path)
     add.add_argument("expected_close")
     add.add_argument("periods", type=Path, help="JSON array containing future periods only")
+    add.add_argument("--expected-result-hash")
     check = subparsers.add_parser("verify")
     check.add_argument("store", type=Path)
     check.add_argument("--expected-close")
+    check.add_argument("--expected-result-hash")
     args = parser.parse_args()
     try:
         if args.command == "init":
             result = initialize(args.store,json.loads(args.request.read_text(encoding="utf-8")))
         elif args.command == "append":
-            result = append(args.store,args.expected_close,json.loads(args.periods.read_text(encoding="utf-8")))
+            result = append(args.store,args.expected_close,
+                            json.loads(args.periods.read_text(encoding="utf-8")),
+                            expected_result_hash=args.expected_result_hash)
         else:
-            result = verify(args.store,args.expected_close)
+            result = verify(args.store,args.expected_close,
+                            expected_result_hash=args.expected_result_hash)
     except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
         parser.exit(2,f"materials-store: {exc}\n")
     print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))

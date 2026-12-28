@@ -48,6 +48,28 @@ def _actual_source(source, opening, *, snapshot):
     need(not snapshot or source["period"]==opening, "actual biological census/stock needs current opening evidence")
 
 
+def _parse_diets(row, opening):
+    """All supplied components are required; adding another unit never substitutes one."""
+    need(("diet" in row) != ("diets" in row), "choose legacy diet or explicit multiple diets")
+    multiple = "diets" in row
+    rows = _list(row["diets"], "diet components") if multiple else [row["diet"]]
+    need(1 <= len(rows) <= 32, "invalid number of required diet components")
+    seen = set()
+    diets = []
+    for raw in rows:
+        source = raw["source"] if multiple else row["source"]
+        evidence(source, opening, "preview")
+        family, unit = label(raw["family"]), label(raw["unit"])
+        need((family, unit) not in seen, "duplicate required diet component")
+        seen.add((family, unit))
+        grades = _list(raw["eligible_grades"], "feed grades")
+        need(grades and len(set(grades)) == len(grades)
+             and set(grades) <= {"G1", "G2", "G3", "G4"}, "invalid qualified feed grades")
+        diets.append(dict(family=family, unit=unit, grades=set(grades), source=source,
+                          rates={stage:num(raw["per_head"][stage], f"{stage} ration") for stage in STAGES}))
+    return diets
+
+
 def _validate_rules(rows, opening):
     rules = {}
     for row in _list(rows, "species rules"):
@@ -69,10 +91,40 @@ def _validate_rules(rows, opening):
             need(key not in pairings, "duplicate lineage pairing")
             evidence(pair["source"], opening, "preview")
             pairings[key] = dict(lineage=label(pair["offspring_lineage"]), source=pair["source"])
-        diet = row["diet"]
-        grades = _list(diet["eligible_grades"], "feed grades")
-        need(grades and len(set(grades)) == len(grades)
-             and set(grades) <= {"G1", "G2", "G3", "G4"}, "invalid qualified feed grades")
+        diets = _parse_diets(row, opening)
+        offspring_tracking = reproduction.get("offspring_tracking", "cohort")
+        need(offspring_tracking in {"cohort", "individual"}, "unknown offspring tracking mode")
+        pedigree_guard = boolean(reproduction.get("require_known_unrelated_individuals",False),
+                                  "known unrelated individual requirement")
+        traits = {}
+        for profile in _list(row.get("lineage_traits",[]), "lineage trait profiles"):
+            lineage = label(profile["lineage"])
+            need(lineage not in traits, "duplicate lineage trait profile")
+            evidence(profile["source"],opening,"preview")
+            markers = profile["traits"]
+            need(isinstance(markers,dict) and 1<=len(markers)<=64, "invalid lineage trait markers")
+            traits[lineage] = dict(traits={label(k):label(v) for k,v in markers.items()},
+                                   source=profile["source"])
+        season = None
+        if "season" in reproduction:
+            raw = reproduction["season"]
+            evidence(raw["source"], opening, "preview")
+            cycle = integer(raw["cycle_periods"], "season cycle", 1, 1200)
+            origin = integer(raw["origin_period"], "season origin", 0, opening)
+            offsets = _list(raw["mating_offsets"], "season mating offsets")
+            offsets = [integer(x, "mating offset", 0, cycle-1) for x in offsets]
+            need(offsets and len(offsets) == len(set(offsets)), "invalid mating season offsets")
+            season = dict(origin=origin, cycle=cycle, offsets=set(offsets), source=raw["source"])
+        diseases = {}
+        for raw in _list(row.get("acute_diseases", []), "acute disease rules"):
+            disease_id = label(raw["id"])
+            need(disease_id not in diseases, "duplicate disease rule")
+            evidence(raw["source"], opening, "preview")
+            need(raw["course"] == "acute_in_period", "only resolved-in-period disease courses are modeled")
+            diseases[disease_id] = dict(
+                source=raw["source"], quarantine=boolean(raw["quarantine_required"], "quarantine requirement"),
+                infection={stage:_rate(raw["infection_rates"][stage], "infection rate") for stage in STAGES},
+                fatality={stage:_rate(raw["case_fatality_rates"][stage], "case fatality rate") for stage in STAGES})
         mortalities = {
             stage: {
                 "fed": _rate(row["mortality"][stage]["fed"], "fed mortality"),
@@ -104,12 +156,21 @@ def _validate_rules(rows, opening):
                 need(output["release"] in {"C0", "C1", "C2", "C3", "C4", "Q"}, "invalid harvest release")
                 need(output["grade"] in {"G0", "G1", "G2", "G3", "G4"}
                      and (output["grade"] != "G0" or output["release"] == "Q"), "invalid harvest grade")
+                age_yields = {}
+                for band in _list(output.get("adult_age_yields",[]), "adult age yield bands"):
+                    age = integer(band["min_adult_periods"], "adult age threshold")
+                    need(age not in age_yields, "duplicate adult age threshold")
+                    evidence(band["source"], opening, "preview")
+                    age_yields[age] = (num(band["per_head"], "age-dependent harvest quantity", positive=True), band["source"])
                 cleaned.append(dict(family=family, unit=label(output["unit"]), flow=output["flow"],
                                     release=output["release"], grade=output["grade"],
-                                    per_head=num(output["per_head"], "harvest output", positive=True)))
+                                    per_head=num(output["per_head"], "harvest output", positive=True),
+                                    age_yields=age_yields))
+            cooldown = integer(action.get("cooldown_periods", 0), "harvest recovery intervals", 0, 1200)
+            need(kind_of_harvest == "renewable" or cooldown == 0, "terminal collection cannot have a cooldown")
             harvests[key] = dict(id=key, kind=kind_of_harvest, eligible_sexes=set(sex),
                                  max_heads=integer(action["max_heads_per_site_period"], "harvest capacity"),
-                                 outputs=cleaned, source=action["source"])
+                                 outputs=cleaned, source=action["source"], cooldown=cooldown)
         rules[name] = dict(source=row["source"], kind=kind, gestation=gestation,
                            egg_periods=egg_periods, juvenile_periods=integer(row["juvenile_periods"], "maturation", 1),
                            adult_periods=adult_periods, offspring=integer(reproduction["offspring_per_mother"], "fecundity", 1),
@@ -118,8 +179,9 @@ def _validate_rules(rows, opening):
                            offspring_reserve_fraction=_rate(reproduction["offspring_reserve_fraction"], "offspring reserve fraction"),
                            male_capacity=integer(reproduction["male_capacity"], "male capacity", 1),
                            allow_underfed_birth=boolean(reproduction["allow_underfed_birth"], "underfed birth permission"),
-                           pairs=pairings, diet_family=label(diet["family"]), diet_unit=label(diet["unit"]),
-                           diet_grades=set(grades), feed_rates={s:num(diet["per_head"][s], f"{s} ration") for s in STAGES},
+                           pairs=pairings, diets=diets, multiple_diets="diets" in row,
+                           offspring_tracking=offspring_tracking, season=season, diseases=diseases,
+                           pedigree_guard=pedigree_guard, traits=traits,
                            mortality=mortalities, harvests=harvests)
     need(rules, "no qualified species rules")
     return rules
@@ -141,8 +203,18 @@ def _run(r):
                     *(row for row in r["registry"] if row["status"]=="qualified")]:
             _actual_source(row["source"],opening,snapshot=False)
         for row in r["species_rules"]:
-            for permission in [*row["reproduction"]["pairings"],*row["harvest_actions"]]:
+            for permission in [*row["reproduction"]["pairings"], *row["harvest_actions"],
+                               *row.get("diets",[]), *row.get("acute_diseases",[]),
+                               *row.get("lineage_traits",[])]:
                 _actual_source(permission["source"],opening,snapshot=False)
+            if "season" in row["reproduction"]:
+                _actual_source(row["reproduction"]["season"]["source"],opening,snapshot=False)
+            for action in row["harvest_actions"]:
+                for output in action["outputs"]:
+                    for band in output.get("adult_age_yields",[]):
+                        _actual_source(band["source"],opening,snapshot=False)
+        for expiry in r.get("opening_feed_expiries",[]):
+            _actual_source(expiry["source"],opening,snapshot=False)
     rules = _validate_rules(r["species_rules"], opening)
     registry = MaterialRegistry(r["registry"], opening, "preview")
     policies = {}
@@ -161,15 +233,20 @@ def _run(r):
         rule = rules[key[2]]
         need(len(set(actions)) == len(actions) and set(actions) <= rule["harvests"].keys(),
              "invalid harvest authorization")
+        preference = [label(x) for x in _list(p.get("preferred_offspring_lineages",[]),
+                                                "preferred offspring lineages")]
+        need(len(preference)==len(set(preference)) and set(preference)<={pair["lineage"] for pair in rule["pairs"].values()},
+             "selective breeding preference must have an authorized cross")
         policies[key] = dict(**minimum, actions=actions, source=p["source"],max_heads=max_heads,
-                             max_mating_females=max_mating,breeding_enabled=breeding_enabled)
+                             max_mating_females=max_mating,breeding_enabled=breeding_enabled,preference=preference)
         # Even empty sites must have actual qualified families, not inferred taxonomy.
-        feed_rule = registry.rows.get(rule["diet_family"])
-        need(feed_rule is not None and feed_rule["status"] == "qualified"
-             and key[0] in feed_rule["owners"] and key[1] in feed_rule["sites"]
-             and rule["diet_unit"] in feed_rule["units"]
-             and bool(set(feed_rule["grades"]) & rule["diet_grades"])
-             and bool(set(feed_rule["releases"]) & {"C0", "C1"}), "feed family unavailable or not eligible")
+        for diet in rule["diets"]:
+            feed_rule = registry.rows.get(diet["family"])
+            need(feed_rule is not None and feed_rule["status"] == "qualified"
+                 and key[0] in feed_rule["owners"] and key[1] in feed_rule["sites"]
+                 and diet["unit"] in feed_rule["units"]
+                 and bool(set(feed_rule["grades"]) & diet["grades"])
+                 and bool(set(feed_rule["releases"]) & {"C0", "C1"}), "feed family unavailable or not eligible")
         for action_id in actions:
             action = rule["harvests"][action_id]
             for output in action["outputs"]:
@@ -179,6 +256,7 @@ def _run(r):
     previous_holds = set(map(label,opening_holds))
     need(len(previous_holds)==len(opening_holds) and previous_holds<=known_sites,"invalid opening holds")
     groups = {}
+    individual_ids = set()
     for g in _list(r["groups"], "opening groups"):
         gid = label(g["id"])
         need(gid not in groups, "duplicate opening cohort")
@@ -193,6 +271,29 @@ def _run(r):
                            reserved=integer(g["reserved"], "reserved heads", 0, count),
                            stage_since=integer(g["stage_since"], "stage entry period", 0, opening),
                            source=g["source"], parent_groups=[label(x) for x in _list(g.get("parent_groups", []), "parents")])
+        profile = rules[key[2]]["traits"].get(g["lineage"])
+        if profile:
+            groups[gid]["lineage_traits"] = profile
+        if "individual_id" in g:
+            iid = label(g["individual_id"])
+            need(count == 1 and iid not in individual_ids, "individual identity requires one unique head")
+            individual_ids.add(iid)
+            groups[gid]["individual_id"] = iid
+        if "parent_individual_ids" in g:
+            need("individual_id" in g, "individual pedigree without individual identity")
+            parents = [label(x) for x in _list(g["parent_individual_ids"], "individual parents")]
+            need(len(parents) <= 2 and len(parents) == len(set(parents)) and iid not in parents,
+                 "invalid known individual parents")
+            groups[gid]["parent_individual_ids"] = parents
+        cooldowns = {aid for aid,action in rules[key[2]]["harvests"].items() if action["cooldown"]}
+        if cooldowns and g["stage"] == "adult":
+            need("last_collections" in g, "adult recovery history required by collection rules")
+        if "last_collections" in g:
+            history = g["last_collections"]
+            need(isinstance(history,dict) and set(history)<=cooldowns, "unknown collection recovery history")
+            need(g["stage"]=="adult" or not history, "nonadult recovery history")
+            groups[gid]["last_collections"] = {aid:integer(last,"last collection",g["stage_since"],opening)
+                                                for aid,last in history.items()}
     pregnancies = {}
     pregnant = {}
     for p in _list(r["pregnancies"], "opening pregnancies"):
@@ -221,6 +322,15 @@ def _run(r):
         pregnancies[pid] = dict(id=pid, female_group=female["id"], male_group=father_id,
                                male_lineage=male_lineage, offspring_lineage=pair["lineage"], females=n,
                                reserved_females=reserve, conceived_period=conceived, due_period=due, source=p["source"])
+        known_parents = [g["individual_id"] for g in (female, groups.get(father_id,{})) if "individual_id" in g]
+        if "parent_individual_ids" in p:
+            recorded = [label(x) for x in _list(p["parent_individual_ids"],"pregnancy individual parents")]
+            need(len(recorded)<=2 and len(recorded)==len(set(recorded)) and set(known_parents)<=set(recorded),
+                 "opening pregnancy individual parents mismatch")
+            need(n==1 or len(recorded)<=1, "multiple mothers cannot share one claimed individual parent pair")
+            known_parents = recorded
+        if known_parents:
+            pregnancies[pid]["parent_individual_ids"] = known_parents
     lots = {}
     seen = set()
     for raw in _list(r["opening_lots"], "opening lots"):
@@ -229,13 +339,31 @@ def _run(r):
         registry.validate(lot)
         lots[lot.id] = lot
     need(len(groups)<=10000 and len(pregnancies)<=10000 and len(lots)<=20000,"opening biological workload exceeds bounds")
+    feed_expiries = {}
+    feed_qualified = {(key[0],key[1],diet["family"],diet["unit"],grade)
+                      for key in policies for diet in rules[key[2]]["diets"] for grade in diet["grades"]}
+    def qualify_feed(lot):
+        return (not lot.living and lot.release in {"C0","C1"} and
+                (lot.owner,lot.site,lot.family,lot.unit,lot.grade) in feed_qualified)
+    def add_expiry(raw, at, eligible):
+        lid = label(raw["lot_id"])
+        need(lid in eligible and lid not in feed_expiries and qualify_feed(lots[lid]),
+             "unknown, duplicate, or ineligible feed expiry record")
+        evidence(raw["source"], at, "preview")
+        expiry = integer(raw["expiry_period"], "feed expiry period")
+        feed_expiries[lid] = dict(expiry=expiry, source=raw["source"])
+    for expiry in _list(r.get("opening_feed_expiries",[]),"opening expiry records"):
+        add_expiry(expiry,opening,lots)
     periods = _list(r["periods"], "periods")
     need(1 <= len(periods) <= 120, "invalid simulation horizon")
     result_periods = []
-    parent_hash = canonical_hash(dict(scope=scope, opening=opening, groups=groups,
-                                     pregnancies=pregnancies, lots=lots, source=r["source"],
-                                     species_rules=r["species_rules"],stock_policies=r["stock_policies"],
-                                     registry=r["registry"],held_sites=sorted(previous_holds),seed_hash=canonical_hash(seed)))
+    opening_state = dict(scope=scope, opening=opening, groups=groups,
+                         pregnancies=pregnancies, lots=lots, source=r["source"],
+                         species_rules=r["species_rules"],stock_policies=r["stock_policies"],
+                         registry=r["registry"],held_sites=sorted(previous_holds),seed_hash=canonical_hash(seed))
+    if "opening_feed_expiries" in r:
+        opening_state["feed_expiries"] = feed_expiries
+    parent_hash = canonical_hash(opening_state)
     for offset, row in enumerate(periods, 1):
         period = integer(row["period"], "period", opening+offset, opening+offset)
         period_evidence = evidence(row["source"], period, "preview")
@@ -245,6 +373,20 @@ def _run(r):
         held_rows = _list(row["held_sites"], "held sites")
         holds = set(map(label, held_rows))
         need(len(held_rows)==len(holds) and holds<=known_sites,"invalid period holds")
+        exposures = {}
+        for exposure in _list(row.get("disease_exposures",[]),"acute disease exposures"):
+            key = tuple(label(exposure[k]) for k in ("owner","site","species"))
+            disease_id = label(exposure["disease"])
+            need(key in policies and disease_id in rules[key[2]]["diseases"],
+                 "unqualified site disease exposure")
+            need((key,disease_id) not in exposures, "duplicate disease exposure")
+            evidence(exposure["source"],period,"preview")
+            exposures[(key,disease_id)] = exposure["source"]
+            if rules[key[2]]["diseases"][disease_id]["quarantine"]:
+                need(key[1] in holds,"disease exposure requires a site hold")
+        exposures_by_site = defaultdict(list)
+        for (key,disease_id),exposure_source in sorted(exposures.items()):
+            exposures_by_site[key].append((disease_id,exposure_source))
         released = set()
         for release in _list(row.get("hold_releases",[]),"hold releases"):
             site = label(release["site"])
@@ -259,6 +401,7 @@ def _run(r):
         births = losses = culled = 0
         materials_events, biological_events, rolls, feed_report = [], [], [], []
         deltas = {}
+        expiry_exceptions = []
         def add_material_event(event):
             eid = label(event["id"])
             need(eid not in seen, "duplicate biological material receipt")
@@ -273,18 +416,43 @@ def _run(r):
             need(len(lots)<20000,"generated lot limit exceeded")
             lots[lot.id] = lot
             add_delta(lot.id, lot.quantity)
+        arrived = set()
         for arrival in _list(row.get("arrivals", []), "authorized arrivals"):
             need(arrival["op"] == "receipt", "biological feed arrival must be an explicit receipt")
             evidence(arrival["source"], period, "preview")
             lot = Lot.parse(arrival["lot"], period, "preview")
             need(lot.flow == "IN" and not lot.living and lot.quantity > ZERO, "invalid feed arrival")
-            need(any(lot.owner == k[0] and lot.site == k[1] and lot.family == rules[k[2]]["diet_family"]
-                     and lot.unit == rules[k[2]]["diet_unit"] and lot.grade in rules[k[2]]["diet_grades"]
-                     and lot.release in {"C0", "C1"} for k in policies), "unqualified feed arrival")
+            need(qualify_feed(lot), "unqualified feed arrival")
             if money(arrival["cost"], "arrival cost") > ZERO:
                 need(arrival["payer"] == lot.owner, "feed payer and owner must match")
             add_lot(lot)
+            arrived.add(lot.id)
             add_material_event(deepcopy(arrival))
+        for expiry in _list(row.get("feed_expiries",[]),"arrival expiry records"):
+            add_expiry(expiry,period,arrived)
+        # The supplied expiry period is the first unusable period, not the
+        # record's date or an inferred date of manufacture.
+        for lid, expiry in sorted(feed_expiries.items()):
+            if period < expiry["expiry"]:
+                continue
+            lot = lots[lid]
+            discard = lot.available
+            if discard:
+                lots[lid] = replace(lot,quantity=lot.quantity-discard)
+                add_delta(lid,-discard)
+                add_material_event(dict(id=_identity(scope,period,"expired-feed",lid),
+                                        op="discard",lot_id=lid,unit=lot.unit,quantity=discard,
+                                        source=period_source,expiry_source=expiry["source"]))
+                biological_events.append(dict(op="feed_expired",lot_id=lid,family=lot.family,
+                                               unit=lot.unit,quantity=discard,expiry_period=expiry["expiry"],
+                                               expiry_source=expiry["source"]))
+            # Other owners' reservations are not disposable authority. Surface
+            # protected expired stock instead of pretending it remains usable.
+            if lot.reserved:
+                exception = dict(op="expired_reserved_feed",lot_id=lid,unit=lot.unit,
+                                 quantity=lot.reserved,expiry_period=expiry["expiry"],expiry_source=expiry["source"])
+                expiry_exceptions.append(exception)
+                biological_events.append(exception)
         def draw(count, rate, *coord):
             # Explicit stochastic rounding of a sourced rate, not a claimed
             # independent-binomial model. Uniform hash coordinate is horizon-stable.
@@ -299,17 +467,43 @@ def _run(r):
             rolls.append(dict(coordinate=coords, population=count, rate=rate,
                               expected=expected, draw=digest, count=rounded))
             return rounded
-        def create_group(template, token, stage, sex, n, reserved, lineage=None, parents=None):
+        def create_group(template, token, stage, sex, n, reserved, lineage=None, parents=None,
+                         parent_individuals=None):
             if not n:
                 return
-            gid = _identity(scope, period, "cohort", *token, sex)
-            need(gid not in groups, "duplicate generated cohort")
-            need(len(groups)<10000, "generated cohort limit exceeded")
-            groups[gid] = dict(**{f:template[f] for f in ("owner","site","species")}, id=gid,
-                               stage=stage, sex=sex, lineage=lineage or template["lineage"],
-                               count=n, reserved=reserved, stage_since=period,
-                               parent_groups=list(parents if parents is not None else [template["id"]]),
-                               source=period_source)
+            rule = rules[template["species"]]
+            stage_transition = parents is None
+            split = not stage_transition and rule["offspring_tracking"] == "individual"
+            count_groups = n if split else 1
+            need(len(groups)+count_groups<=10000, "generated cohort limit exceeded")
+            for index in range(count_groups):
+                gid = _identity(scope, period, "cohort", *token, sex, "individual", index) if split else \
+                      _identity(scope, period, "cohort", *token, sex)
+                need(gid not in groups, "duplicate generated cohort")
+                row = dict(**{f:template[f] for f in ("owner","site","species")}, id=gid,
+                           stage=stage, sex=sex, lineage=lineage or template["lineage"],
+                           count=1 if split else n, reserved=int(index<reserved) if split else reserved,
+                           stage_since=period,
+                           parent_groups=list(parents if parents is not None else [template["id"]]),
+                           source=period_source)
+                if stage_transition and "individual_id" in template:
+                    need(n==1, "individual stage transition must conserve one head")
+                    row["individual_id"] = template["individual_id"]
+                    if "parent_individual_ids" in template:
+                        row["parent_individual_ids"] = template["parent_individual_ids"]
+                elif split:
+                    iid = _identity(gid, "individual")
+                    need(iid not in individual_ids, "duplicate generated individual")
+                    individual_ids.add(iid)
+                    row["individual_id"] = iid
+                    if parent_individuals:
+                        row["parent_individual_ids"] = list(parent_individuals)
+                profile = rule["traits"].get(row["lineage"])
+                if profile:
+                    row["lineage_traits"] = profile
+                if stage=="adult" and any(a["cooldown"] for a in rule["harvests"].values()):
+                    row["last_collections"] = {}
+                groups[gid] = row
         # Segment pregnant and nonpregnant mothers by reserve category, so
         # fed/unfed mortality can affect real pregnancies and cannot free dead mothers.
         segments = []
@@ -340,28 +534,38 @@ def _run(r):
         for s in segments:
             g = groups[s["gid"]]
             rule = rules[g["species"]]
-            rate = rule["feed_rates"][g["stage"]]
-            required = rate*s["count"]
-            remaining = required
-            key = g["owner"],g["site"],rule["diet_family"],rule["diet_unit"]
-            queues = [feed_index[(*key,grade)] for grade in sorted(rule["diet_grades"])]
-            while remaining:
-                candidates = [q[0] for q in queues if q]
-                if not candidates:
-                    break
-                lid = min(candidates,key=lambda lid:(lots[lid].source["period"],lid))
-                lot = lots[lid]
-                qty = min(remaining, lot.available)
-                lots[lid] = replace(lot, quantity=lot.quantity-qty)
-                if not lots[lid].available:
-                    feed_index[(*key,lot.grade)].popleft()
-                add_delta(lid, -qty)
-                add_material_event(dict(id=_identity(scope,period,"feed",g["id"],s["pid"],s["reserved"],lid),
-                                         op="consume", lot_id=lid, unit=lot.unit, quantity=qty,
-                                         source=period_source, biological_group=g["id"], biological_rule=rule["source"]))
-                remaining -= qty
-            consumed = required-remaining
-            fed = s["count"] if rate == ZERO else int(consumed//rate)
+            components = []
+            fed = s["count"]
+            for diet in rule["diets"]:
+                rate = diet["rates"][g["stage"]]
+                required = rate*s["count"]
+                remaining = required
+                key = g["owner"],g["site"],diet["family"],diet["unit"]
+                queues = [feed_index[(*key,grade)] for grade in sorted(diet["grades"])]
+                while remaining:
+                    candidates = [q[0] for q in queues if q]
+                    if not candidates:
+                        break
+                    lid = min(candidates,key=lambda lid:(lots[lid].source["period"],lid))
+                    lot = lots[lid]
+                    qty = min(remaining, lot.available)
+                    lots[lid] = replace(lot, quantity=lot.quantity-qty)
+                    if not lots[lid].available:
+                        feed_index[(*key,lot.grade)].popleft()
+                    add_delta(lid, -qty)
+                    add_material_event(dict(id=_identity(scope,period,"feed",g["id"],s["pid"],s["reserved"],lid),
+                                             op="consume", lot_id=lid, unit=lot.unit, quantity=qty,
+                                             source=period_source, biological_group=g["id"], biological_rule=diet["source"]))
+                    remaining -= qty
+                consumed = required-remaining
+                component_fed = s["count"] if rate == ZERO else int(consumed//rate)
+                fed = min(fed, component_fed)
+                component = dict(required=required, consumed=consumed, shortage=remaining,
+                                 feed_family=diet["family"], unit=diet["unit"])
+                if rule["multiple_diets"]:
+                    component["component_fully_fed"] = component_fed
+                    component["diet_source"] = diet["source"]
+                components.append(component)
             # A sourced maximum adult-period age, if supplied, supersedes rate mortality.
             dies_of_age = (g["stage"] == "adult" and rule["adult_periods"] is not None
                            and period-g["stage_since"] >= rule["adult_periods"])
@@ -370,6 +574,26 @@ def _run(r):
                             "mortality", g["id"], s["pid"], s["reserved"], "fed")
             unfed_loss = draw(s["count"]-fed, ONE if dies_of_age else mortality["underfed"],
                               "mortality", g["id"], s["pid"], s["reserved"], "underfed")
+            base_loss = fed_loss+unfed_loss
+            for disease_id,exposure_source in exposures_by_site[_location(g)]:
+                disease = rule["diseases"][disease_id]
+                # Acute disease resolves before close; survivors are modeled as
+                # recovered, never inferred to be chronic carriers.
+                for feeding, survivors in (("fed",fed-fed_loss),("underfed",s["count"]-fed-unfed_loss)):
+                    if not survivors:
+                        continue
+                    infected = draw(survivors,disease["infection"][g["stage"]],"infection",
+                                    disease_id,g["id"],s["pid"],s["reserved"],feeding)
+                    dead = draw(infected,disease["fatality"][g["stage"]],"disease-mortality",
+                                disease_id,g["id"],s["pid"],s["reserved"],feeding)
+                    if feeding=="fed":
+                        fed_loss += dead
+                    else:
+                        unfed_loss += dead
+                    biological_events.append(dict(op="acute_disease",disease=disease_id,group=g["id"],
+                                                   pregnancy=s["pid"],reserved=s["reserved"],feeding=feeding,
+                                                   at_risk=survivors,infected=infected,deaths=dead,recovered=infected-dead,
+                                                   rule_source=disease["source"],exposure_source=exposure_source))
             lost = fed_loss+unfed_loss
             losses += lost
             g["count"] -= lost
@@ -382,14 +606,17 @@ def _run(r):
                     p["reserved_females"] -= lost
             s["fed"] = fed-fed_loss
             s["underfed"] = s["count"]-fed-unfed_loss
-            feed_report.append(dict(group=g["id"], pregnancy=s["pid"], reserved=s["reserved"],
-                                    owner=g["owner"],site=g["site"],species=g["species"],
-                                    required=required, consumed=consumed, shortage=remaining,
-                                    feed_family=rule["diet_family"], unit=rule["diet_unit"], fully_fed=fed,
-                                    fed_losses=fed_loss, underfed_losses=unfed_loss))
-            if lost:
+            entry = dict(group=g["id"], pregnancy=s["pid"], reserved=s["reserved"],
+                         owner=g["owner"],site=g["site"],species=g["species"])
+            if rule["multiple_diets"]:
+                entry["components"] = components
+            else:
+                entry.update(components[0])
+            entry.update(fully_fed=fed,fed_losses=fed_loss,underfed_losses=unfed_loss)
+            feed_report.append(entry)
+            if base_loss:
                 biological_events.append(dict(op="mortality", group=g["id"], pregnancy=s["pid"],
-                                               count=lost, reserved=lost if s["reserved"] else 0,
+                                               count=base_loss, reserved=base_loss if s["reserved"] else 0,
                                                rule_source=rule["source"], age_limit=dies_of_age))
         # Stage transitions only for fully-fed surviving cohorts outside holds.
         for s in segments:
@@ -457,13 +684,14 @@ def _run(r):
             reserve = draw(n,rule["offspring_reserve_fraction"],"offspring-reserve",p["id"],s["reserved"])
             if rule["kind"] == "oviparous":
                 create_group(g,("delivery",p["id"],s["reserved"]),"egg","unsexed",n,reserve,
-                             p["offspring_lineage"],[g["id"],p["male_group"]])
+                             p["offspring_lineage"],[g["id"],p["male_group"]],p.get("parent_individual_ids"))
             else:
                 for is_reserved, count in ((True,reserve),(False,n-reserve)):
                     females = draw(count,rule["female_fraction"],"birth-sex",p["id"],s["reserved"],is_reserved)
                     for sex,size in (("female",females),("male",count-females)):
                         create_group(g,("delivery",p["id"],s["reserved"],is_reserved),"juvenile",sex,size,
-                                     size if is_reserved else 0,p["offspring_lineage"],[g["id"],p["male_group"]])
+                                     size if is_reserved else 0,p["offspring_lineage"],[g["id"],p["male_group"]],
+                                     p.get("parent_individual_ids"))
             biological_events.append(dict(op="lay" if rule["kind"]=="oviparous" else "birth",
                                            pregnancy=p["id"], mothers=delivered,count=n,reserved=reserve,
                                            rule_source=rule["source"]))
@@ -489,10 +717,25 @@ def _run(r):
             policy = policies[key]
             if not policy["breeding_enabled"]:
                 continue
+            season = rule["season"]
+            if season and (period-season["origin"])%season["cycle"] not in season["offsets"]:
+                biological_events.append(dict(op="mating_blocked",group=female["id"],reason="breeding season",
+                                               season_source=season["source"]))
+                continue
             available = fseg["fed"]
             if future_heads[key]+rule["offspring"]>policy["max_heads"]:
                 biological_events.append(dict(op="mating_blocked",group=female["id"],reason="site capacity"))
-            for m in males_by_site[key]:
+            candidates = males_by_site[key]
+            # The role can rank authorized offspring lineages. It cannot create
+            # an otherwise forbidden pairing or infer genetic measurements.
+            if policy["preference"]:
+                rank = {lineage:i for i,lineage in enumerate(policy["preference"])}
+                def preferred(m):
+                    male = groups[m["segment"]["gid"]]
+                    matching = rule["pairs"].get((female["lineage"],male["lineage"]))
+                    return rank.get(matching["lineage"],len(rank)) if matching else len(rank)+1
+                candidates = sorted(candidates,key=preferred)
+            for m in candidates:
                 if not available:
                     break
                 mseg = m["segment"]
@@ -500,6 +743,21 @@ def _run(r):
                 matching = rule["pairs"].get((female["lineage"],male["lineage"]))
                 if not matching or _location(female) != _location(male) or not m["capacity"]:
                     continue
+                if rule["pedigree_guard"]:
+                    female_parents = set(female.get("parent_individual_ids",[]))
+                    male_parents = set(male.get("parent_individual_ids",[]))
+                    if ("individual_id" not in female or "individual_id" not in male or
+                        len(female_parents)!=2 or len(male_parents)!=2):
+                        reason = "insufficient individual pedigree"
+                    elif (female_parents & male_parents or female["individual_id"] in male_parents or
+                          male["individual_id"] in female_parents):
+                        reason = "known parent-child or sibling pairing"
+                    else:
+                        reason = None
+                    if reason:
+                        biological_events.append(dict(op="mating_blocked",group=female["id"],male_group=male["id"],
+                                                       reason=reason,rule_source=rule["source"]))
+                        continue
                 capacity_left = max(0,policy["max_heads"]-future_heads[key])//rule["offspring"]
                 attempted = min(available,m["capacity"],capacity_left,
                                 max(0,policy["max_mating_females"]-site_attempts.get(key,0)))
@@ -521,6 +779,9 @@ def _run(r):
                                            male_lineage=male["lineage"],offspring_lineage=matching["lineage"],
                                            females=conceived,reserved_females=conceived if fseg["reserved"] else 0,
                                            conceived_period=period,due_period=period+rule["gestation"],source=period_source)
+                    known_parents = [g["individual_id"] for g in (female,male) if "individual_id" in g]
+                    if known_parents:
+                        pregnancies[pid]["parent_individual_ids"] = known_parents
                     future_heads[key] += conceived*rule["offspring"]
                     # Newly pregnant heads must not be harvested/cull candidates.
                     fseg["fed"] -= conceived
@@ -555,6 +816,13 @@ def _run(r):
                     if (not cap or s["reserved"] or s["pid"] is not None or not s["fed"] or _location(g)!=key
                         or g["stage"]!="adult" or g["sex"] not in action["eligible_sexes"]):
                         continue
+                    if action["cooldown"]:
+                        last = g.get("last_collections",{}).get(aid)
+                        if last is not None and period-last < action["cooldown"]:
+                            biological_events.append(dict(op="collection_recovering",group=g["id"],action=aid,
+                                                           available_period=last+action["cooldown"],
+                                                           rule_source=action["source"]))
+                            continue
                     n = min(cap,s["fed"],g["count"]-g["reserved"])
                     if action["kind"]=="terminal":
                         c = census(key)
@@ -566,6 +834,12 @@ def _run(r):
                     cap -= n
                     record = _identity(scope,period,"harvest",*key,aid,g["id"])
                     for output in action["outputs"]:
+                        age = period-g["stage_since"]
+                        bands = [threshold for threshold in output["age_yields"] if threshold <= age]
+                        yield_source = None
+                        if bands:
+                            per_head,yield_source = output["age_yields"][max(bands)]
+                            output = dict(output,per_head=per_head)
                         lot = _output_lot(_identity(record,output["family"]),key,action,output,n,
                                           period_source,period,registry)
                         add_lot(lot)
@@ -574,9 +848,13 @@ def _run(r):
                         mat = dict(id=_identity(record,lot.family,"receipt"),source=period_source,
                                    op="recover" if action["kind"]=="terminal" else "harvest_observed",
                                    lot=json_safe(lot),biological_group=g["id"],biological_rule=action["source"])
+                        if yield_source is not None:
+                            mat["biological_yield_source"] = yield_source
                         if action["kind"]=="terminal":
                             mat["recovery_record"]=record
                         add_material_event(mat)
+                    if action["cooldown"]:
+                        g.setdefault("last_collections",{})[aid] = period
                     if action["kind"]=="terminal":
                         g["count"] -= n
                         s["fed"] -= n
@@ -590,8 +868,13 @@ def _run(r):
                                                    action=aid,group=g["id"],count=n,record=record,
                                                    rule_source=action["source"],policy_source=policy["source"]))
         groups = {gid:g for gid,g in groups.items() if g["count"]}
+        active_individuals = set()
         for g in groups.values():
             need(0 <= g["reserved"] <= g["count"] <= 10**9, "cohort reserve or count conservation")
+            if "individual_id" in g:
+                iid = g["individual_id"]
+                need(g["count"]==1 and iid not in active_individuals,"individual identity conservation")
+                active_individuals.add(iid)
         for gid in {p["female_group"] for p in pregnancies.values()}:
             g = groups[gid]
             entries = [p for p in pregnancies.values() if p["female_group"]==gid]
@@ -624,14 +907,16 @@ def _run(r):
                                        within_capacity=site_heads(key)<=policy["max_heads"]))
         aggregated_feed = {}
         for item in feed_report:
-            key=(item["owner"],item["site"],item["feed_family"],item["unit"])
-            totals=aggregated_feed.setdefault(key,dict(required=ZERO,consumed=ZERO,shortage=ZERO))
-            for name in totals:
-                totals[name]+=item[name]
+            for component in item.get("components",[item]):
+                key=(item["owner"],item["site"],component["feed_family"],component["unit"])
+                totals=aggregated_feed.setdefault(key,dict(required=ZERO,consumed=ZERO,shortage=ZERO))
+                for name in totals:
+                    totals[name]+=component[name]
         feed_totals = [dict(owner=k[0],site=k[1],family=k[2],unit=k[3],**v)
                        for k,v in sorted(aggregated_feed.items())]
         blocked_deliveries = [e for e in biological_events if e["op"]=="delivery_blocked"]
-        requires_adjudication = bool(blocked_deliveries or any(not x["within_capacity"] for x in reserve_status))
+        requires_adjudication = bool(blocked_deliveries or expiry_exceptions or
+                                     any(not x["within_capacity"] for x in reserve_status))
         body = json_safe(dict(period=period,parent_hash=parent_hash,source=period_source,input_source=row["source"],
                               opening_heads=opening_heads,births=births,
                               losses=losses,terminal_harvest_heads=culled,closing_heads=closing_heads,
@@ -640,6 +925,11 @@ def _run(r):
                               biological_events=biological_events,materials_events=materials_events,rolls=rolls,
                               held_sites=sorted(holds),hold_releases=row.get("hold_releases",[]),reserve_status=reserve_status,
                               blocked_deliveries=blocked_deliveries,requires_adjudication=requires_adjudication))
+        if feed_expiries:
+            body["feed_expiries"] = json_safe(feed_expiries)
+            body["expiry_exceptions"] = json_safe(expiry_exceptions)
+        if exposures:
+            body["disease_exposures"] = json_safe(row["disease_exposures"])
         body["state_hash"] = canonical_hash(body)
         parent_hash = body["state_hash"]
         result_periods.append(body)

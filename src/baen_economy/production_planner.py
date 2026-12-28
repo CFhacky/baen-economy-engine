@@ -54,7 +54,7 @@ def _product(raw):
     return tuple(label(raw[k]) for k in ("owner","site","family","unit","grade","release"))
 
 
-def _plan(request: dict, candidates: list[dict], demand: list[dict]) -> dict:
+def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_only=False) -> dict:
     need(isinstance(request,dict) and request.get("schema")==SCHEMA and request.get("mode")=="preview",
          "production planning requires a materials preview request")
     opening = integer(request["opening_period"],"opening period")
@@ -69,8 +69,10 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict]) -> dict:
     owners = set(request["eligible_owners"])
     cash = Cash.parse(request["cash"])
     hold = money(periods[0]["close"]["hold"],"required operating hold")
-    need(cash.free >= hold,"operating hold exceeds available cash")
-    need(type(demand) is list and 0<len(demand)<=MAX_ORDERS,"invalid confirmed demand list")
+    protected = money(periods[0]["close"].get("protected_operating","0"),"protected operating cash")
+    need(cash.free >= hold+protected,"operating hold or protection exceeds available cash")
+    need(type(demand) is list and (_model_only or bool(demand)) and len(demand)<=MAX_ORDERS,
+         "invalid confirmed demand list")
     orders = {}
     for order in demand:
         oid = label(order["id"]); need(oid not in orders,"duplicate confirmed order")
@@ -89,7 +91,8 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict]) -> dict:
         # stock committed to this order, not gross request or speculative sales.
         q = num(order["net_unfilled"],"confirmed net unfilled quantity")
         orders[oid]=(p,q)
-    need(type(candidates) is list and 0<len(candidates)<=MAX_VARIABLES,"invalid qualified process candidate list")
+    need(type(candidates) is list and (_model_only or bool(candidates)) and len(candidates)<=MAX_VARIABLES,
+         "invalid qualified process candidate list")
     templates = sorted(deepcopy(candidates), key=lambda c:label(c["event"]["id"]))
     seen_events=set(); seen_output=set(lots)
     capacities: dict[tuple,Decimal] = {}
@@ -99,7 +102,7 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict]) -> dict:
     def cap(key,value):
         need(capacities.get(key,value)==value,"inconsistent shared capacity")
         capacities[key]=value
-    cap(("cash",),cash.free-hold)
+    cap(("cash",),cash.free-hold-protected)
     for order_id,(_,q) in orders.items(): cap(("order",order_id),q)
     for t in templates:
         e=t["event"]; demand_id=label(t["demand_id"])
@@ -147,6 +150,12 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict]) -> dict:
             if v: maximum=min(maximum,int(capacities[k]//v))
         need(0<=maximum<=MAX_COEFFICIENT,"batch bound outside supported range")
         upper.append(maximum)
+    if _model_only:
+        # Internal model with exact rows shared by the standalone and joint
+        # optimizer; no selected events or independent resource authority.
+        return dict(templates=templates, capacities=capacities, measures=measures,
+                    objectives=objectives, per_cost=per_cost, upper=upper,
+                    orders=orders)
     scipy,milp,Bounds,LinearConstraint,np=_solver()
     keys=sorted(capacities)
     lhs=[]; rhs=[]

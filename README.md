@@ -214,6 +214,10 @@ authorized by these synthetic and historical-replay calculation paths.
 - [Autonomous procurement](docs/PROCUREMENT.md)
 - [Autonomous biological simulation](docs/AUTONOMOUS_BIOLOGY.md)
 - [GM economy preview handoff](docs/GM_ECONOMY_PREVIEW.md)
+- [Joint procurement and production optimisation](docs/ECONOMY_OPTIMIZER.md)
+- [Materials performance and benchmark](docs/PERFORMANCE.md)
+- [Offline campaign intake and market discovery](docs/CAMPAIGN_INTAKE.md)
+- [Parallel independent scenario comparison](docs/SCENARIO_COMPARISON.md)
 
 These workflows require explicit source-backed parameters; they do not
 supply missing campaign stock, order, census or cash data, and never post

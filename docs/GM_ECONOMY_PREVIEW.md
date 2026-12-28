@@ -92,3 +92,32 @@ Standalone acceptance tests: `PYTHONPATH=src python -m unittest discover -s test
 The complete public CI includes independent product and journal verification;
 the private New Path integration must pin this exact public commit and test
 its registered workflow and checkpoint replay before deployment.
+
+## Refinements: chronological research and joint sourcing
+
+Explicit `research_timeline: true` requires the trusted private host to call
+`evaluate_gm_timeline(..., after_close=...)`. A normal preview rejects this
+flag without the driver. One cumulative materials simulation keeps the
+original actual opening, registry, stock, duplicate receipts and cash;
+research at each separately dated commercial close receives only exact
+projected account/stock values. The host may spend or commit the uncommitted
+research reserve and spend already-authorized commitments, never create
+funds, release an existing commitment back into uncommitted research, spend
+operating/restricted/advance accounts, or mutate material stock. The next
+commercial sweep sees the resulting research balances. `research_checkpoints`
+and `after_close_research` disclose before/after cash, and hash-bound period
+receipts preserve parent continuity. Ordinary material requests and store
+replay hashes remain unchanged. Timeline receipts are non-postable and are
+reproducible only with the original private GM driver, not as stand-alone
+materials journal requests.
+
+Optional `joint` packet provides `production_candidates`, `production_demand`,
+`procurement_demands`, `supplier_offers`, `controls`, `procurement_weights`,
+optional `existing_orders` and `make_or_buy`. It invokes the real joint HiGHS
+planner, applies its exact stock-reserve/process events and protects purchase
+commitments in one ledger. The separate procurement/production paths cannot
+run alongside it. Currently one empty planning period only, with no competing
+material events; do not treat its proposals as deliveries or sales. Separately
+observed future checkpoints can be compared with `schedule_joint_periods`.
+Optional multiple biological diets are included in the authoritative feed
+stream check. No canonical promotion, signature or purchase payment.

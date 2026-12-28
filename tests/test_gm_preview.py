@@ -2,7 +2,7 @@ import copy
 import importlib.util
 import unittest
 from decimal import Decimal
-from baen_economy.gm_preview import evaluate_gm_preview, SCHEMA
+from baen_economy.gm_preview import evaluate_gm_preview, evaluate_gm_timeline, SCHEMA
 from baen_economy.operator_codec import canonical_hash
 from test_materials import request, sale, lot
 
@@ -141,6 +141,28 @@ class GMPreviewTests(unittest.TestCase):
             lot_id="feed-a",quantity="1",unit="kg",source=src(1)))
         with self.assertRaisesRegex(ValueError,"authoritative biological feed stream"):run(p,o)
 
+    def test_secondary_diet_is_part_of_shared_feed_authority(self):
+        from test_biology_refinements import multi_component
+        p,o=combined_fixture(); b=multi_component(p["biology"],quantity="10")
+        p["materials"]["opening_lots"]=copy.deepcopy(b["opening_lots"])
+        p["materials"]["registry"]=copy.deepcopy(b["registry"])
+        p["inventory_map"].append(dict(owner="collective",site="forge",family="water",unit="litre",
+            grade="G2",release="C1",item="water",units_per_quantity="10",source=src()))
+        o["inventory"]["water"]=100
+        def bind(node):
+            if type(node) is dict:
+                if "source_id" in node:node.update(src(node["period"]))
+                else:
+                    for v in node.values():bind(v)
+            elif type(node) is list:
+                for v in node:bind(v)
+        bind(p)
+        result=run(p,o)
+        self.assertEqual(result["projected_inventory"]["water"],60)
+        p["materials"]["periods"][0]["events"].append(dict(id="extra-water",op="consume",
+            lot_id="water-a",quantity="1",unit="litre",source=src(1)))
+        with self.assertRaisesRegex(ValueError,"authoritative biological feed stream"):run(p,o)
+
     def test_purchase_commitment_precedes_research_sweep(self):
         p,o=combined_fixture()
         # 50 units of planned proposals plus 50 floor protect the entire opening
@@ -222,5 +244,78 @@ class GMPreviewTests(unittest.TestCase):
         p["materials"]["opening_lots"][0]["grade"]="G1"
         p["materials"]["registry"][0]["grades"].append("G1")
         with self.assertRaisesRegex(ValueError,"mapping"):run(p,o)
+
+    def test_timeline_research_changes_next_sweep_without_new_actual_opening(self):
+        p,o=fixture();p["research_timeline"]=True
+        second=copy.deepcopy(p["materials"]["periods"][0]);second.update(period=2,source=src(2))
+        second["events"]=[dict(sale(id="second-sale",quantity="2",collected="10",contract_id="s2"),source=src(2))]
+        p["materials"]["periods"].append(second)
+        p["period_ends"].append(dict(period=2,day=60,source=src()))
+        original=copy.deepcopy(p);views=[]
+        def research(view):
+            views.append(copy.deepcopy(view));a=view["accounts"]
+            if view["period"]==1:a["research"]-=1500
+            return a
+        result=evaluate_gm_timeline(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,after_close=research)
+        self.assertEqual(p,original)
+        self.assertEqual([v["accounts"]["research"] for v in views],[2000,1000])
+        self.assertEqual(result["projected_accounts"]["research"],1000)
+        self.assertEqual(result["projected_inventory"]["fibres"],20)
+        self.assertEqual(result["cash_delta_minor"],1500)
+        self.assertTrue(result["timeline_nonpostable"])
+        self.assertEqual(result["materials"]["periods"][1]["parent_hash"],result["materials"]["periods"][0]["state_hash"])
+        self.assertFalse(result["canonical"]);self.assertFalse(result["postable"])
+        with self.assertRaisesRegex(ValueError,"trusted GM checkpoint"):run(p,o)
+
+    def test_timeline_hook_cannot_create_or_release_cash(self):
+        for operation in ("mint","release_commitment","operating","escrow","bad_type"):
+            p,o=fixture();p["research_timeline"]=True
+            def bad(view):
+                a=view["accounts"]
+                if operation=="mint":a["research"]+=1
+                if operation=="release_commitment":a["research"]+=1;a["commitment"]-=1
+                if operation=="operating":a["operating"]-=1
+                if operation=="escrow":a["advance"]+=1
+                if operation=="bad_type":a["research"]=True
+                return a
+            with self.subTest(operation=operation),self.assertRaises(ValueError):
+                evaluate_gm_timeline(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,after_close=bad)
+
+    def test_timeline_preserves_duplicate_historical_receipt_barrier(self):
+        p,o=fixture();p["research_timeline"]=True
+        second=copy.deepcopy(p["materials"]["periods"][0]);second.update(period=2,source=src(2))
+        second["events"]=[dict(sale(id="different-event"),source=src(2))]
+        p["materials"]["periods"].append(second)
+        p["period_ends"].append(dict(period=2,day=60,source=src()))
+        with self.assertRaisesRegex(ValueError,"duplicate settled contract"):
+            evaluate_gm_timeline(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,after_close=lambda v:v["accounts"])
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"),"optional SciPy not installed")
+    def test_joint_optimizer_handoff_reserves_purchase_cash_and_manufactures(self):
+        from test_economy_optimizer import scenario
+        from test_procurement import demand,quote,controls
+        p,o=fixture();r,cs,ds=scenario();r["seed"]=None
+        p["materials"]=r;o["inventory"]={"fibres":60,"cloth":0}
+        p["inventory_map"].append(dict(p["inventory_map"][0],family="cloth",item="cloth"))
+        p["joint"]=dict(production_candidates=cs,production_demand=ds,
+            procurement_demands=[demand(quantity="6")],supplier_offers=[quote(unit_price="3",concession_prices={})],
+            controls=controls(),procurement_weights={"d":"2"})
+        def bind(node):
+            if type(node) is dict:
+                if "source_id" in node:node.update(src(node["period"]))
+                else:
+                    for v in node.values():bind(v)
+            elif type(node) is list:
+                for v in node:bind(v)
+        bind(p)
+        result=run(p,o)
+        self.assertEqual(result["joint"]["planned_batches"],{"cloth-order":3})
+        self.assertEqual(result["projected_inventory"],{"fibres":0,"cloth":30})
+        self.assertEqual(result["projected_accounts"]["operating"],9400)
+        self.assertEqual(result["procurement"]["funding"]["proposed_commitments"],"18")
+        self.assertEqual(result["procurement"]["placed_orders"],0)
+        self.assertEqual(result["materials"]["periods"][0]["financial"]["protected_operating"],"68")
+        p["production"]={}
+        with self.assertRaisesRegex(ValueError,"separate planners"):run(p,o)
 
 if __name__=="__main__":unittest.main()

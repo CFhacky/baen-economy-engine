@@ -228,7 +228,11 @@ def run_materials(request: dict) -> dict:
         return _run(request)
 
 
-def _run(r):
+def _run(r, *, after_close=None):
+    # Only the internal, non-posting GM timeline supplies a trusted host
+    # callback, never a request field. Ordinary material/store replay remains
+    # entirely declarative and keeps its original hashes.
+    need(after_close is None or r.get("mode")=="preview", "research hook requires preview mode")
     need(isinstance(r,dict) and r.get("schema")==SCHEMA,"wrong materials schema")
     mode = r["mode"]; need(mode in {"preview","replay"},"only preview or replay")
     scope = label(r["scope"]); opening_period=integer(r["opening_period"],"opening period")
@@ -580,6 +584,21 @@ def _run(r):
             state["customer_advance_escrow"]=sum((c.advance for c in contract_book.contracts.values()),ZERO)
             state["contract_receivables"]=sum((c.receivable for c in contract_book.contracts.values()),ZERO)
             state["contract_journal"]=contract_book.journal[journal_start:]
+        if after_close is not None:
+            # The callback cannot mutate stock, contracts, operating cash or
+            # the source request; it receives an independent JSON-safe view.
+            commercial_cash=cash
+            next_cash=Cash.parse(after_close(period,json_safe(state),json_safe(fin)))
+            need((next_cash.free,next_cash.restricted,next_cash.audit_hold)==
+                 (cash.free,cash.restricted,cash.audit_hold),"research changed protected commercial cash")
+            need(next_cash.research<=cash.research and
+                 next_cash.research-next_cash.committed<=cash.research-cash.committed,
+                 "research checkpoint created or released funds")
+            cash=next_cash
+            state["cash"]=cash
+            fin["after_close_research"]={"commercial_cash":commercial_cash,
+                 "research_spent":commercial_cash.research-cash.research,
+                 "committed_after":cash.committed,"uncommitted_after":cash.research-cash.committed}
         body=json_safe(dict(period=period,parent_hash=parent_hash,entries=entries,financial=fin,state=state))
         body["state_hash"]=canonical_hash(body);parent_hash=body["state_hash"];history.append(body)
     result=json_safe(dict(schema=RESULT_SCHEMA,mode=mode,scope=scope,request_hash=request_hash,
