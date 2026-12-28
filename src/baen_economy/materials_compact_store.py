@@ -190,15 +190,19 @@ def _write_segment(db, opening_hash, periods, result, state, seq, chain_hash, ca
 
 
 def _read(db, expected_anchor=None):
-    row = db.execute("SELECT schema,opening_json,opening_hash,calculator_hash FROM metadata WHERE singleton=1").fetchone()
-    need(row is not None and row[0]==SCHEMA, "missing or unsupported compact opening")
-    opening_hash = row[2]
-    calc = _hash_string(row[3])
-    opening = _decode(row[1], opening_hash)
+    # Do not filter the singleton key: even an ignored extra row is invalid
+    # journal structure, and a restored SQL trigger cannot prove none exist.
+    meta = db.execute("SELECT singleton,schema,opening_json,opening_hash,calculator_hash "
+                      "FROM metadata LIMIT 2").fetchall()
+    need(len(meta)==1 and meta[0][:2]==(1,SCHEMA), "invalid compact opening singleton")
+    _, _, opening_raw, opening_hash, calc = meta[0]
+    calc = _hash_string(calc)
+    opening = _decode(opening_raw, opening_hash)
     need(type(opening) is dict and "periods" not in opening, "invalid compact opening")
-    head = db.execute("SELECT seq,state_json,state_hash,anchor FROM checkpoint WHERE singleton=1").fetchone()
-    need(head is not None, "missing compact checkpoint")
-    seq, raw, sh, anchor = head
+    heads = db.execute("SELECT singleton,seq,state_json,state_hash,anchor "
+                       "FROM checkpoint LIMIT 2").fetchall()
+    need(len(heads)==1 and heads[0][0]==1, "invalid compact checkpoint singleton")
+    _, seq, raw, sh, anchor = heads[0]
     _hash_string(anchor)
     if expected_anchor is not None:
         need(_hash_string(expected_anchor)==anchor, "stale or wrong external checkpoint anchor")

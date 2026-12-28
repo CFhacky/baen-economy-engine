@@ -79,6 +79,74 @@ class CompactStoreAcceptance(unittest.TestCase):
                   opening_lots=[lot("fiber","silk","8",flow="RN")])
         self.compare(r,[1,2])
 
+    def test_derived_fractional_lot_quantities_and_protected_reserves_resume_exactly(self):
+        # Each request coefficient is within the public 24-place scale bound.
+        # Manufacturing takes 1e-25 from each input, producing a *derived*
+        # on-hand balance at 25 places; protected stock's reserve tracks it.
+        process=manufacture(1,"micro","ordinary","protected","1e-12","0")
+        for inp in process["inputs"]:
+            inp["per_batch"]="1e-13"
+        process.update(authorization="protected-issue",release_authorization="release",
+                       independent_assay="assay")
+        r=request(month(1,[process]),*[month(n) for n in range(2,26)],
+                  opening_lots=[lot("ordinary","silk","1"),
+                                lot("protected","wire","1",release="C3",reserve="1")])
+        # The audit batching boundary must work too, not just the append path.
+        ordinary=run_materials(r)
+        remaining={x["id"]:x for x in ordinary["periods"][-1]["state"]["lots"]}
+        self.assertEqual(remaining["ordinary"]["quantity"],"0.9999999999999999999999999")
+        self.assertEqual(remaining["protected"]["quantity"],"0.9999999999999999999999999")
+        self.assertEqual(remaining["protected"]["reserved"],"0.9999999999999999999999999")
+        self.compare(r,[1,23,1])
+
+    def test_derived_checkpoint_scale_does_not_relax_public_input_bound(self):
+        for field in ("quantity","reserved"):
+            with self.subTest(field=field):
+                raw=lot("stock","wire","1")
+                raw[field]="1e-25"
+                with self.assertRaisesRegex(ValueError,"out of bounds"):
+                    run_materials(request(month(1),opening_lots=[raw]))
+
+    def test_internal_restore_rejects_invalid_derived_quantity_and_reserve(self):
+        # The parser is not caller-controlled on append. Probe its invariants
+        # directly as defense-in-depth, without minting any external anchor.
+        r=request(month(1),opening_lots=[lot("stock","wire","1",reserve=".5")])
+        opening={key:value for key,value in r.items() if key!="periods"}
+        _,state=store._segment(opening,r["periods"])
+        for changes in (dict(quantity="-1"),dict(reserved="-1"),dict(reserved="1.1"),
+                        dict(quantity="1000000000000000001"),dict(quantity="NaN"),
+                        dict(reserved="Infinity"),dict(quantity=.5)):
+            with self.subTest(changes=changes):
+                malformed=copy.deepcopy(state)
+                malformed["lots"][0].update(changes)
+                with self.assertRaises(ValueError):
+                    store._segment(opening,[month(2)],malformed)
+
+    def test_hidden_extra_singleton_rows_are_rejected_before_simulation(self):
+        for table,trigger_name,columns in (
+            ("metadata","metadata_no_insert","schema,opening_json,opening_hash,calculator_hash"),
+            ("checkpoint","checkpoint_no_insert","seq,state_json,state_hash,anchor"),
+        ):
+            with self.subTest(table=table):
+                path=Path(self.tmp.name)/(table+".sqlite")
+                out=store.initialize(path,request(month(1)))
+                with sqlite3.connect(path) as db:
+                    trigger=db.execute("SELECT sql FROM sqlite_master WHERE name=?",
+                                       (trigger_name,)).fetchone()[0]
+                    db.execute("DROP TRIGGER "+trigger_name)
+                    db.execute("PRAGMA ignore_check_constraints=ON")
+                    db.execute("INSERT INTO "+table+" SELECT 2,"+columns+" FROM "+table+
+                               " WHERE singleton=1")
+                    db.execute(trigger)
+                before=path.read_bytes()
+                with patch.object(store,"_segment",wraps=store._segment) as calculator:
+                    with self.assertRaisesRegex(ValueError,"singleton"):
+                        store.verify(path,anchor(out))
+                    with self.assertRaisesRegex(ValueError,"singleton"):
+                        store.append(path,anchor(out),[month(2)])
+                    self.assertEqual(calculator.call_count,0)
+                self.assertEqual(path.read_bytes(),before)
+
     def test_append_only_computes_new_periods_and_beyond_legacy_limit(self):
         r=request(*[month(n) for n in range(1,121)])
         out=store.initialize(self.path,r)

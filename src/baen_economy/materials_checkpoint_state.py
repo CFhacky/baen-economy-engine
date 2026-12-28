@@ -6,7 +6,9 @@ verified before any restoration. These hashes are not source authority.
 """
 from __future__ import annotations
 
-from .materials import Cash, Lot, ZERO, boolean, integer, label, money, need, num
+from decimal import Decimal
+
+from .materials import Cash, Lot, ZERO, boolean, evidence, integer, label, money, need, num
 from .operator_codec import canonical_hash, json_safe
 from .source_values import exact_decimal
 
@@ -74,7 +76,17 @@ def restore_state(state, request, registry):
         parents = row["parents"]
         need(type(parents) is list, "checkpoint parents malformed")
         source_period = integer(row["source"]["period"], "checkpoint lot source period", 0, period)
-        lot = Lot.parse(row, source_period, mode, tuple(map(label, parents)))
+        # A product of two valid input coefficients can have more than 24
+        # decimal places. The lot balance (including any protected reserve)
+        # is derived arithmetic, not a fresh request/event quantity.
+        quantity = exact_decimal(row["quantity"], label="checkpoint lot quantity")
+        reserved = exact_decimal(row["reserved"], label="checkpoint lot reserved")
+        need(ZERO <= reserved <= quantity <= Decimal("1e18"),
+             "checkpoint lot quantity or reserve out of bounds")
+        lot = Lot(row["id"], row["family"], row["site"], row["owner"], row["flow"],
+                  row["unit"], row["grade"], row["release"], row["renewable"], row["living"],
+                  quantity, reserved, evidence(row["source"], source_period, mode),
+                  tuple(map(label, parents)))
         need(lot.id not in lots, "duplicate checkpoint lot id")
         # Lots are retained even when depleted, including their parent IDs.
         need(all(parent in lots for parent in lot.parents), "checkpoint lost lot ancestry")
