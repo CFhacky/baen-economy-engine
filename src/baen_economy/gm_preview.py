@@ -183,6 +183,13 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
                    for row in b["stock_policies"]
                    for rule in [rules[row["species"]]]
                    for diet in (rule["diets"] if "diets" in rule else [rule["diet"]])}
+        # An optional persistent-health plan consumes treatment stock from
+        # the same finite stream as food. Competing material operations
+        # cannot bypass the biological planner's period-by-period ledger.
+        feed_keys.update((row["owner"],row["site"],treatment["family"],treatment["unit"])
+                         for row in b["stock_policies"]
+                         for disease in rules[row["species"]].get("chronic_diseases",[])
+                         if (treatment:=disease.get("treatment")) is not None)
         need(len(biology["periods"])==len(r["periods"]), "biology/materials horizon mismatch")
         for bp,mp in zip(biology["periods"],r["periods"]):
             need(bp["period"]==mp["period"],"biology/materials period mismatch")
@@ -292,14 +299,15 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
         result=_run(r,after_close=checkpoint)
     if biology is not None:
         # Autonomous population trajectories are computed from their own finite
-        # feed stream. Other receipts/consumption/reservations must not silently
-        # alter it between periods; route feed arrivals through biology instead.
+        # feed and treatment stream. Other receipts/consumption/reservations
+        # must not silently alter it between periods; route these arrivals
+        # through biology instead.
         def feed_state(lots):
             return {lot["id"]:{k:lot[k] for k in (*IDENTITY,"quantity","reserved","living")}
                     for lot in lots if tuple(lot[k] for k in ("owner","site","family","unit")) in feed_keys}
         for bp,mp in zip(biology["periods"],result["periods"]):
             need(feed_state(bp["lots"])==feed_state(mp["state"]["lots"]),
-                 "other material operations alter the authoritative biological feed stream")
+                 "other material operations alter the authoritative biological feed stream or treatment stock")
     # Material execution is the only cash/physical authority. A procurement
     # proposal is disclosed but not booked or treated as an accepted delivery.
     audits=[]
@@ -350,3 +358,36 @@ def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_clo
     """
     with localcontext(Context(prec=64)):
         return _evaluate(packet,allowed_sources,seed,gm_opening,after_close)
+
+
+def evaluate_gm_industrial_advisory(packet, scenario, *, allowed_sources, seed, gm_opening, forecast_approval):
+    """Trusted-host forecast from a reconciled GM opening, independently of play.
+
+    The output deliberately has no projected GM closing account/inventory
+    registers or economy_end_day. It must never be routed into the ordinary
+    economy-then-research checkpoint executor as realized business activity.
+    The caller prepares both the input packet and scenario source receipts.
+    """
+    with localcontext(Context(prec=64)):
+        _fields(packet,{"schema","materials","account_map","inventory_map","period_ends",
+                        "source_receipts","approval","audit"})
+        need(label(forecast_approval)!=packet["approval"] and forecast_approval in gm_opening["authorizations"],
+             "separate GM industrial forecast authorization required")
+        r=packet["materials"]
+        need(len(r["periods"])==1 and not r["periods"][0]["events"] and not r.get("recurring"),
+             "industrial advisory requires one empty opening-check period and no concurrent operations")
+        opening=_evaluate(packet,allowed_sources,seed,gm_opening)
+        _source_tree(scenario,allowed_sources,r["opening_period"])
+        from .industrial_schedule import plan_industrial_schedule
+        inputs=deepcopy(r);inputs["seed"]=seed
+        forecast=plan_industrial_schedule(inputs,scenario)
+        need(forecast["canonical"] is False and forecast["postable"] is False and forecast["writes"]==0
+             and forecast["actual_receipts"]==0 and forecast["actual_purchases"]==0,
+             "industrial advisory cannot create transactions")
+        body=json_safe(dict(schema="tnp.economy.gm-industrial-advisory/1",canonical=False,postable=False,
+                            campaign_time_advanced=False,writes=0,forecast_only=True,
+                            opening_accounts=opening["opening_accounts"],opening_inventory=opening["opening_inventory"],
+                            opening_day=gm_opening["clock"],packet_hash=opening["packet_hash"],
+                            forecast_approval=forecast_approval,industrial_forecast=forecast))
+        body["result_hash"]=canonical_hash(body)
+        return body

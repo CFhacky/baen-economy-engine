@@ -53,10 +53,12 @@ def survey_market(request, catalogue, *, allowed_sources, seed):
             required=integer(row["margin_required"],"discovery threshold",0,27)
             quantity=num(row["quantity"],positive=True);price=money(row["indicative_unit_price"])
             if (row["site"],row["family"],row["side"])!=(site,family,side) or not start<=period<=end:continue
-            _source(row["source"],allowed_sources,period,require_actual=True)
             check=checks.get(row["channel"])
             already=key in known
             if not already and not (check and check[0] and check[1]>=required):continue
+            # Only a visible lead must have prepared evidence for disclosure.
+            # Inaccessible sources do not affect the result or reveal existence.
+            _source(row["source"],allowed_sources,period,require_actual=True)
             visible.append({"id":key,"site":site,"family":family,"side":side,"counterparty":row["counterparty"],
                 "quantity":quantity,"unit":row["unit"],"indicative_unit_price":price,"valid_until":end,
                 "visibility":"known" if already else "discovered_in_preview", "source":row["source"],

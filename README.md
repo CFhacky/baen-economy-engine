@@ -218,6 +218,10 @@ authorized by these synthetic and historical-replay calculation paths.
 - [Materials performance and benchmark](docs/PERFORMANCE.md)
 - [Offline campaign intake and market discovery](docs/CAMPAIGN_INTAKE.md)
 - [Parallel independent scenario comparison](docs/SCENARIO_COMPARISON.md)
+- [Externally anchored compact materials journal](docs/MATERIALS_COMPACT_JOURNAL.md)
+- [Multi-period industrial manufacturing forecast](docs/INDUSTRIAL_SCHEDULE.md)
+- [Market discovery to authorized planning](docs/MARKET_PLANNING.md)
+- [Material quality-review preflight and shelf-life design](docs/MATERIAL_PERISHABILITY_DESIGN.md)
 
 These workflows require explicit source-backed parameters; they do not
 supply missing campaign stock, order, census or cash data, and never post

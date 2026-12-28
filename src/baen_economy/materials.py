@@ -228,11 +228,16 @@ def run_materials(request: dict) -> dict:
         return _run(request)
 
 
-def _run(r, *, after_close=None):
+def _run(r, *, after_close=None, _resume=None, _capture=None):
     # Only the internal, non-posting GM timeline supplies a trusted host
     # callback, never a request field. Ordinary material/store replay remains
     # entirely declarative and keeps its original hashes.
     need(after_close is None or r.get("mode")=="preview", "research hook requires preview mode")
+    # Resume/capture are trusted internal arguments of the compact journal,
+    # never request fields. GM callbacks have separate private engine state;
+    # no portable materials checkpoint can authorize resuming those callbacks.
+    need(after_close is None or (_resume is None and _capture is None),
+         "research hook cannot use a materials-only checkpoint")
     need(isinstance(r,dict) and r.get("schema")==SCHEMA,"wrong materials schema")
     mode = r["mode"]; need(mode in {"preview","replay"},"only preview or replay")
     scope = label(r["scope"]); opening_period=integer(r["opening_period"],"opening period")
@@ -286,8 +291,13 @@ def _run(r, *, after_close=None):
     if "opening_contracts" in r:
         opening_body["contracts"]=r["opening_contracts"]
     parent_hash=canonical_hash(opening_body)
+    previous_period=opening_period
+    if _resume is not None:
+        from .materials_checkpoint_state import restore_state
+        previous_period,parent_hash,lots,cash,cohorts,seen,recovery_seen,purchase_documents,contract_book = restore_state(
+            _resume, r, registry)
     for i,p in enumerate(periods,1):
-        period=integer(p["period"],"period"); need(period==opening_period+i,"nonconsecutive period")
+        period=integer(p["period"],"period"); need(period==previous_period+i,"nonconsecutive period")
         evidence(p["source"],period,mode)
         gross=paid=ZERO
         ctrl=p["close"]
@@ -601,6 +611,10 @@ def _run(r, *, after_close=None):
                  "committed_after":cash.committed,"uncommitted_after":cash.research-cash.committed}
         body=json_safe(dict(period=period,parent_hash=parent_hash,entries=entries,financial=fin,state=state))
         body["state_hash"]=canonical_hash(body);parent_hash=body["state_hash"];history.append(body)
+    if _capture is not None:
+        from .materials_checkpoint_state import capture_state
+        _capture(capture_state(r,period,parent_hash,lots,cash,cohorts,seen,
+                               recovery_seen,purchase_documents,contract_book))
     result=json_safe(dict(schema=RESULT_SCHEMA,mode=mode,scope=scope,request_hash=request_hash,
                           periods=history,rolls=rolls,canonical=False,campaign_time_advanced=False,
                           ledger={"transaction_count":0,"posting_count":0,"postable":False},

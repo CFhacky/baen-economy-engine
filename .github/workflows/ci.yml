@@ -85,11 +85,14 @@ jobs:
         run: |
           mkdir -p reports
           python tools/benchmark_materials_store.py --periods 12 --receipts 4 --repeats 3 | tee reports/materials-performance.json
+          python tools/benchmark_compact_materials_store.py --periods 24 --receipts 4 --repeats 3 | tee reports/materials-compact-performance.json
       - uses: actions/upload-artifact@v4
         if: matrix.python-version == '3.12'
         with:
           name: synthetic-materials-performance
-          path: reports/materials-performance.json
+          path: |
+            reports/materials-performance.json
+            reports/materials-compact-performance.json
           if-no-files-found: error
 
   sandbox-products-e2e:

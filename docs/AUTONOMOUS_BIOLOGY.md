@@ -35,7 +35,7 @@ request, not a species template to adopt without evidence.
 | `pregnancies` | Explicit opening gestations with unique identity, female cohort, father cohort/lineage, authorized offspring lineage, number of pregnant and reserved females, conception and due period, evidence. An empty list explicitly means no opening gestations in this request. |
 | `opening_lots`, `registry` | Existing material lot and strict qualified-family registry shapes; all lots are validated. |
 | `opening_held_sites` | Explicit opening site holds, including an empty list if none. |
-| `periods` | Consecutive periods (1–120) with evidence, held-site list, and explicit feed receipt arrivals/hold releases where applicable. |
+| `periods` | Consecutive periods (1–120) with evidence, held-site list, and explicit feed or qualified treatment-stock receipt arrivals/hold releases where applicable. |
 
 The actual-opening basis requires ratified/observed authority, current-opening
 evidence for opening populations, gestations and lots, and non-scenario
@@ -53,7 +53,7 @@ Prospective holds do not authorize any actual release of a campaign facility.
 
 1. Validate dates, authority, registry, unique receipts, explicit arrivals,
    cohorts, pedigree permits, capacity and stock floors. An arrival must be a
-   qualified nonliving feed receipt with declared cost; the materials engine
+   qualified nonliving feed or treatment-stock receipt with declared cost; the materials engine
    separately validates and pays that cost from operating cash.
 2. Allocate finite feed to opening cohorts. Reserved segments take priority,
    then pregnant segments, then stable cohort/pregnancy identity. Use FIFO by
@@ -66,7 +66,9 @@ Prospective holds do not authorize any actual release of a campaign facility.
 3. Apply explicitly sourced fed/unfed per-stage mortality to reserved and
    unreserved segments, pregnant and nonpregnant separately. A supplied adult
    age limit supersedes the stage rate. Deaths can reduce an actual reserve or
-   gestation; reservations do not make a head biologically immune.
+   gestation; reservations do not make a head biologically immune. Optional
+   explicitly supplied chronic conditions progress after ordinary and acute
+   mortality, with any qualified treatment drawn from finite shared stock.
 4. Hatch or mature surviving fully fed groups only at the sourced stage age
    and outside holds; retain reserve and lineage through splits. Oviparous
    offspring are unsexed until hatch; viviparous offspring are born juveniles.
@@ -123,7 +125,7 @@ in `run_materials`. Its preview can consume the returned material events:
 
 - An explicit input arrival is passed through unchanged as a `receipt` and
   must be funded by the materials engine.
-- A biological feed allocation is one unique `consume` for the exact lot and
+- A biological feed or treatment-stock allocation is one unique `consume` for the exact lot and
   amount. Do not debit it again independently.
 - Renewable collections are `harvest_observed` in the **legacy material API
   preview**; the generated source is explicitly projection/forward scenario.
@@ -284,9 +286,8 @@ The modeled acute course resolves within the period: surviving infected
 heads are recorded as recovered. Disease deaths reduce live, reserved and
 pregnant headcounts exactly once and are visible in `acute_disease` events.
 Additional concurrent acute exposures are resolved in stable site/disease
-order against remaining survivors. No chronic carriers, spread between
-sites, incubation duration, disease transmission, immunity, medical
-treatments or disease cost are inferred.
+order against remaining survivors. The acute course itself does not infer
+chronic carriers, spread, incubation, immunity, treatment or disease cost.
 
 Renewable actions may supply `cooldown_periods` (integer interval from a
 collection to the next eligible one). Opening adult groups then require
@@ -306,18 +307,141 @@ evidence restrictions as the original model. Period-dependent exposures,
 receipts and expiry records are prospective and generate only projected
 events. No source inputs authorize a canonical posting.
 
+## Persistent fictional conditions and abstract heritable markers
+
+The implementation also accepts explicitly supplied, optional chronic
+conditions. No species or disease rule is inferred, and no real pathogen,
+clinical treatment, biomedical or genetic procedure is represented. These
+are bounded game-level state transitions backed by the caller's rules.
+
+### Persistent health
+
+Per-species `chronic_diseases` consists of up to 32 separately sourced rules:
+
+- `id`, `course: "persistent_individual"`, `source`,
+  `quarantine_required`.
+- `infection_rates`, `untreated_fatality_rates`, and
+  `untreated_recovery_rates`, each explicitly mapped to egg, juvenile and
+  adult stages. Probabilities are exact decimal values between zero and one.
+- Optional `contact_exposure: {source, infection_rates}` defines an
+  abstract, within-site exposure chance for a healthy individual if at
+  least one opening active case of that condition is present within the
+  same owner/site/species. No population-size multiplier, cross-site or
+  environmental spread, or contact behavior is inferred. Cases acquired
+  this period do not expose others until the next period. Explicit exposure
+  takes precedence over local contact for the same condition, without
+  stacking the two chances.
+- Optional `treatment: {source, family, unit, eligible_grades, per_head,
+  treated_fatality_rates, treated_recovery_rates}` supplies a qualified
+  fictional care item and abstract alternate transition rates. The stock
+  quantity per head is strictly positive, with exact units and grade.
+
+Persistent-condition rules require individual tracking, including
+`reproduction.offspring_tracking: "individual"`. Each opening head needs a
+unique individual identity and explicit `chronic_condition`: null means
+the sourced opening health record has no modeled active condition;
+`{disease, onset_period, source}` records an existing active condition.
+Omission is rejected rather than construed as healthy. Actual openings
+require current authoritative condition evidence and non-scenario
+authority for the static condition, local-contact and treatment rules.
+Closing preview groups retain the active condition until resolution;
+groups without an active condition omit the field, which is not authority
+to create a new actual health record.
+
+A period's optional `chronic_disease_exposures` list uses the same explicit
+owner/site/species/disease/source shape as the acute exposure list. A newly
+affected head remains active at least until the following period. On each
+following period, after natural and acute losses, the existing condition
+uses the supplied fatality rate, then the corresponding conditional
+recovery rate among survivors. Only a full qualified treatment changes
+which rates apply. No treatment means untreated rates, not an assumed
+recovery. Persistent conditions block hatching, maturity, mating, delivery
+and harvest until resolution. A blocked due delivery remains an
+adjudication exception; the engine makes no claim that indefinitely
+delayed gestation is biologically possible. A quarantined site remains
+held for the entire period in which an active opening case exists, even
+if the last case resolves. Independent assay and explicit authorization
+remain required in a later period before release.
+
+A period may authorize a bounded `treatment_plans` list of
+`{owner, site, species, disease, max_heads, source}`. No plan or exhausted
+capacity means an untreated outcome. Each plan is a separate allocated
+capacity; the caller must have allocated shared labor explicitly rather
+than reusing one specialist's hours in multiple plans. The established
+reserved-first/pregnant-first/stable-ID care order applies. Each segment's
+ration and condition progression precede the next segment. If an item is
+qualified for both feed and treatment, this documented care order applies
+to the same finite lots. Treatment requires the full specified amount
+before any debit; inadequate stock causes no partial treatment. Exact
+FIFO lot reductions are reconciled by the materials engine, which also
+funds declared supply arrivals. Reserved or controlled stock is protected.
+No additional labor, prices, pharmacy, immunity or treatment efficacy is
+inferred.
+
+Period output includes active `chronic_status` counts, the treatment plans,
+`chronic_onset`, `chronic_progress` and `chronic_treatment` events, and a
+`treatment_report` with per-case required/consumed quantity and status.
+`stock_gap_at_attempt` is the shortfall at that particular attempt, not
+an aggregate procurement amount; a failed attempt leaves unspent stock
+available to the next case, so summing these gaps would be misleading.
+Any still-active condition is an explicit `requires_adjudication` reason.
+The GM preview protects both feed and treatment stock from competing
+material operations across every projected monthly close. All events and
+draws remain non-postable.
+
+### Marker inheritance and selective breeding
+
+Species may supply an optional `inheritance: {source, loci}`, with one
+to eight independent, abstract loci, each `{id, alleles: [label, label]}`
+defining two distinct sourced marker alternatives. This requires
+individual offspring tracking. An opening head must have an exact
+`genotype: {locus: [marker, marker]}` with all declared loci and only
+permitted marker labels; the two markers at each locus are normalized as
+an unordered pair. There is no guessed genotype or mutation.
+
+Every inherited gestation freezes the mother's and father's individual
+marker pairs at conception. An opening gestation must provide two named
+parents and explicit `parent_genotypes: {mother: genotype, father: genotype}`,
+consistent with every parent still in the opening census. A missing sire
+does not trigger an inferred genotype: the actual historical pregnancy
+record must contain the snapshot. Each individual birth selects one
+marker from each parent at each independent locus using separate stable
+50/50 draw coordinates. The resulting marker pair persists across hatch
+and maturity. It is an abstract Mendelian-style marker model, not an
+assertion about phenotype, physiology, environmental expression, mutation,
+linkage, chromosomal behavior or fertility.
+
+An optional stock-policy `preferred_sire_markers: [{locus, allele}]` (one
+preference per declared locus) ranks compatible available sires by the
+number of preferred marker copies. Explicit offspring lineage rank remains
+the first priority, marker score breaks that rank, and stable cohort
+order is the final tie-break. No preference creates a forbidden cross,
+overrides pedigree, season, disease, reserve or capacity restrictions, or
+guarantees the desired offspring genotype.
+
+The combined six-period synthetic fixture
+`fixtures/biology/autonomous-persistent-synthetic.json` demonstrates
+existing gestation delayed by illness and hold, exact treatment-stock
+debits, recovery and authorized release followed by inherited offspring
+markers. It finishes monthly populations 2/2/2/4/4/6 and active condition
+counts 0/2/0/0/0/0; all materials reconcile with the independent materials
+operator. Older fixtures without these optional rules retain their exact
+previous result hashes.
+
 ## Model boundaries
 
 - Forecast only. Does not create campaign species, rates, pedigree, actual
   site census, material qualification, research progress or canonical status.
-- Optional individual tracking, known immediate-family guards and
-  source-declared lineage phenotypes are not a probabilistic allele,
-  mutation, fertility-trait or distant kinship model. No genetics is
-  inferred from an unsourced species description.
-- No arbitrary diet substitution or nutrient-level formulation, chronic
-  disease/transmission, postpartum interval, veterinary treatments,
-  automated capacity expansion, broad storage-process spoilage or meat
-  processing model. Expiry operates on explicitly dated feed only.
+- Optional individual tracking, known immediate-family guards, declared
+  lineage phenotypes and independent abstract markers are not a complete
+  genetic, mutation, fertility-trait or distant kinship model. No genetics
+  is inferred from an unsourced species description.
+- Persistent health is individual-only, single-condition at a time;
+  optional same-site exposure is a sourced abstract rate, not a detailed
+  epidemiology or clinical treatment model. No arbitrary diet substitution,
+  nutrient-level formulation, postpartum interval, automated capacity
+  expansion, broad storage-process spoilage or meat processing model.
+  Biology-specific expiry continues to operate on explicitly dated feed only.
 - Multiple required feed families and units may compete for qualified
   finite lots; no units are combined. Different site/species capacity
   policies remain independent; a shared physical pen across multiple

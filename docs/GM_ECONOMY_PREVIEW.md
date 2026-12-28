@@ -121,3 +121,23 @@ material events; do not treat its proposals as deliveries or sales. Separately
 observed future checkpoints can be compared with `schedule_joint_periods`.
 Optional multiple biological diets are included in the authoritative feed
 stream check. No canonical promotion, signature or purchase payment.
+
+### Additional source-bound advisory interfaces
+
+`evaluate_gm_industrial_advisory(packet, scenario, allowed_sources=...,
+seed=..., gm_opening=..., forecast_approval=...)` is a **separate** trusted-host
+API, not the ordinary economy-then-research execution workflow. It verifies
+the standard GM opening, prepared roles and exact cash/stock mapping, requires
+one empty opening-check period and independently granted forecast approval,
+and returns a nonpostable conditional multi-period schedule. It deliberately
+returns no GM closing registers, cash posting, or economy end day; forecast
+arrivals and WIP must never be injected as actual stock or clock changes.
+See [industrial schedule](INDUSTRIAL_SCHEDULE.md). The private live host is
+not wired to this advisory endpoint.
+
+The market planning adapter requires its own private catalogue and independently
+granted follow-up records. These private inputs must not enter a player-facing
+GM packet; see [market planning](MARKET_PLANNING.md). The ordinary GM preview
+continues to protect all biological diet and optional treatment supplies against
+overlapping material consumption/reservation. General expiry is only a separate
+quality-review diagnostic at this revision.
