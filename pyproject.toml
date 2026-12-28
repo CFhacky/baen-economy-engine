@@ -19,7 +19,9 @@ baen-food = "baen_economy.food_cli:main"
 baen-agriculture = "baen_economy.agriculture_cli:main"
 baen-food-ops = "baen_economy.food_ops_server:main"
 baen-whole-economy = "baen_economy.whole_economy_cli:main"
+baen-materials = "baen_economy.materials:main"
 baen-tick = "baen_economy.http_api:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+

@@ -79,3 +79,12 @@ The 29 August 2026 90-row Registry export is included. The 700 KB page-body snap
 ## License
 
 MIT. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+
+
+### Evidence-bound materials workflow
+
+The optional `baen-materials` sidecar adds multi-period lot, finite recovery,
+renewable yield, cohort census, processing capacity, release controls and
+cleared-cash/R&D reconciliation. See [Materials workflow](docs/MATERIALS_WORKFLOW.md)
+and the [synthetic fixture](fixtures/materials/synthetic-two-month.json).
+It is preview/replay only and does not change the canonical-month refusal.
