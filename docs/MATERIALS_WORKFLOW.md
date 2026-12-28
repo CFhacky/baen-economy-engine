@@ -131,3 +131,43 @@ campaign's books. For a later batch, re-run a frozen append-only preview
 request, not a purported canonical checkpoint. A cross-request durable
 continuation adapter with transaction identity and source reconciliation
 remains required before unattended monthly campaign posting.
+
+## Versioned continuation and explicit contract lifecycle
+
+Optional strict `registry` rows must specify a family, qualified mapping of legal
+owners/sites/units/flows/grades/release classes, dated evidence and a qualification
+reference, or mark the family `unavailable` with a reason. Unmapped families fail
+closed. Structural source validation is not external authentication. Quarantine
+cannot be blocked by a narrower normal release class.
+
+Contract events use `contract_open`, `contract_pay`, `contract_delivery`,
+`contract_refund`, and `contract_close`. Explicit seller and external buyer,
+agreement, price authority, quantity, unit, deadline and family define a contract.
+Payments need unique receipts, delivery needs independent delivery/QC receipts.
+Only accepted delivery earns revenue and only cleared receivables contribute to
+operating cash, preventing customer advances from funding R&D. Rejected goods
+return into a separate quarantined lot; later release or disposal requires an
+independent operation. Refunds debit unapplied advance escrow only; cancellation
+requires authorization and cannot erase outstanding balances. Contract journals
+are balanced synthetic preview records, never actual postings. Legacy fully
+settled sale/service operations remain supported.
+
+Use [append-only local state](MATERIALS_CONTINUATION.md) and the [qualified batch
+planner](PRODUCTION_PLANNER.md) for separately authorized previews. Neither makes
+the engine a live campaign posting system.
+
+### Biological census and independent accounting
+
+`biology.run_biology` checks explicit species-specific incubation, maturation,
+fecundity, feed and sex/stage schedules. Dated cohort receipts conserve headcount
+and reserves, prevent premature maturation or duplicate events, require explicit
+pedigree authority, and block forecast reproduction/transitions during holds or
+feed shortages. Rates and event counts are sourced inputs, not an invented
+species simulator. Feed requirement summaries do not debit material stock by
+themselves; reconcile actual feed-lot issues in the materials journal. Fully
+automated species breeding decisions, random mortality, and dated facility
+biology remain gated on verified source models.
+
+[Independent Beancount](CONTRACT_JOURNAL_VALIDATION.md) validates the contract
+journal with the actual external checker and an exact-cent event chart. This
+is a secondary audit, not a canonical ledger posting.

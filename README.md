@@ -199,3 +199,12 @@ renewable yield, cohort census, processing capacity, release controls and
 cleared-cash/R&D reconciliation. See [Materials workflow](docs/MATERIALS_WORKFLOW.md)
 and the [synthetic fixture](fixtures/materials/synthetic-two-month.json).
 It is preview/replay only and does not change the canonical-month refusal.
+
+### Consolidated industrial workflow
+
+The branch reconciles the restored standalone engine and the materials preview.
+Use the [materials workflow](docs/MATERIALS_WORKFLOW.md), [acceptance contract](docs/MATERIALS_ACCEPTANCE.md),
+[durable local continuation](docs/MATERIALS_CONTINUATION.md), and
+[optional real SciPy/HiGHS production planner](docs/PRODUCTION_PLANNER.md).
+No canonical month, actual ledger posting, Notion write or campaign advance is
+authorized by these synthetic and historical-replay calculation paths.

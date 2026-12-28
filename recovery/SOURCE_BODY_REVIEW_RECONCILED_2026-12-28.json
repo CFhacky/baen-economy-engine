@@ -1,0 +1,50 @@
+{
+  "schema": "tnp.economy.source-body-review/1",
+  "captured_at": "2026-12-28",
+  "campaign_boundary": "Day 7 Hammer 1495 DR",
+  "authority": "MODEL-PROPOSED",
+  "purpose": "Track exhaustive source-page body review separately from collection row/property census coverage without publishing private GM prose.",
+  "privacy_rule": "Persist page IDs, edit timestamps, content hashes and review dispositions only. Do not publish private Notion page bodies in this standalone repository.",
+  "retained_core_target": 1620,
+  "current_live_target": 1381,
+  "contextual_authority_records": 7,
+  "tracking_status": "IN_PROGRESS",
+  "reviewed_retained_core": 1560,
+  "unread_retained_core": 60,
+  "hashed_body_receipts": 1251,
+  "selective_reads_are_not_exhaustive_coverage": true,
+  "known_limitation": "The previous 2026-09-19 COMPLETE receipt assumed property-row hashes could substitute for body-read hashes. Restored overlay uses 81 committed body revision/hash receipts; 60 NPC B/C pack records lack both fields and remain UNMEASURED until genuine body receipts are recovered. Private GM prose unpublished. Canonical month closed.",
+  "completion_rule": "COMPLETE only when every retained core record has a body-read receipt or an explicit no-body/not-applicable disposition, with stable source ID, source revision/edit timestamp, content hash where a body exists, and economic review disposition.",
+  "allowed_dispositions": [
+    "ECONOMIC_INPUT",
+    "ECONOMIC_CONTEXT",
+    "NON_ECONOMIC",
+    "HISTORICAL_ONLY",
+    "FUTURE_ONLY",
+    "SUPERSEDED",
+    "CONFLICT",
+    "MISSING_DATA",
+    "MISSING_MECHANICS",
+    "NO_BODY_NOT_APPLICABLE"
+  ],
+  "notion_writes": 0,
+  "campaign_time_advanced": false,
+  "canonical": false,
+  "review_queue": "recovery/SOURCE_REVIEW_QUEUE_2026-09-18.json",
+  "historical_checkpoint": {
+    "artifact": "recovery/LIVE_CENSUS_ACQUISITION_MANIFEST_2026-09-17.json",
+    "records": 372,
+    "page_body_acquired_false": 372,
+    "note": "Historical acquisition checkpoint only. Later selective reads are not promoted to exhaustive body-review receipts."
+  },
+  "queue_counts": {
+    "retained_core_records": 1620,
+    "UNMEASURED": 60,
+    "UNKNOWN": 60,
+    "UNREVIEWED": 60,
+    "REVIEWED": 1251,
+    "NO_BODY_NOT_APPLICABLE": 309
+  },
+  "overlay": "src/baen_economy/completeness.py::_apply_verified_npc_ingest (only digest-bearing body-read receipts).",
+  "historical_completion_claim": "recovery/SOURCE_BODY_REVIEW_RECEIPT_2026-09-18.json"
+}

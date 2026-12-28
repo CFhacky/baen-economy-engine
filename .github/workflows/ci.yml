@@ -27,11 +27,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install exact Mesa upstream product on Python 3.12
+      - name: Install pinned Mesa and SciPy products on Python 3.12
         if: matrix.python-version == '3.12'
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e '.[mesa]'
+          python -m pip install -e '.[mesa,optimizer]'
+          python -m pip install beancount==3.2.3
       - name: Compile Python source, tests, and tools
         run: python -m compileall -q src tests tools
       - name: Run public standalone regression suite

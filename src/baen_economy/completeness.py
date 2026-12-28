@@ -23,7 +23,11 @@ DEFAULT_EXECUTION_CENSUS = PROJECT_ROOT / "recovery/LIVE_EMPIRE_SOURCE_CENSUS_EX
 DEFAULT_SEMANTIC = PROJECT_ROOT / "recovery/SOURCE_SEMANTIC_EVIDENCE_2026-09-18.json"
 DEFAULT_DRIVERS = PROJECT_ROOT / "recovery/ECONOMY_DRIVER_COVERAGE_2026-09-17.json"
 DEFAULT_CLOSE = PROJECT_ROOT / "recovery/EMPIRE_CLOSE_RECOVERY_2026-09-18.json"
-DEFAULT_BODY_RECEIPT = PROJECT_ROOT / "recovery/SOURCE_BODY_REVIEW_RECEIPT_2026-09-18.json"
+DEFAULT_BODY_RECEIPT = PROJECT_ROOT / "recovery/SOURCE_BODY_REVIEW_RECONCILED_2026-12-28.json"
+NPC_BODY_BATCH_FILES = tuple(
+    PROJECT_ROOT / f"recovery/NPC_BODY_INGEST_{name}_2026-09-19.json"
+    for name in ("BATCH_G1", "BATCH_G2", "BATCH_G3", "REMAINING_A", "REMAINING_B", "REMAINING_C")
+)
 DEFAULT_REVIEW_QUEUE = PROJECT_ROOT / "recovery/SOURCE_REVIEW_QUEUE_2026-09-18.json"
 
 EXPECTED_DRIVER_REGISTRY = frozenset({
@@ -162,6 +166,51 @@ def _execution_core_records(execution: dict[str, Any]) -> dict[str, dict[str, An
     return result
 
 
+def _apply_verified_npc_ingest(queue: dict[str, Any]) -> int:
+    """Overlay committed body receipts, without converting property-row hashes to body evidence.
+
+    The 2026-09-19 completion receipt referred to this overlay, but the runtime
+    never executed it. The final two packs lack both body revision and body
+    digest; preserve those records as UNMEASURED rather than forge or infer a
+    digest. The historical receipt is retained, not rewritten.
+    """
+    rows = queue.get("records")
+    if not isinstance(rows, list):
+        raise CompletenessError("source review queue records malformed")
+    by_id = {row["source_id"]: row for row in rows}
+    seen: set[str] = set()
+    unverified = 0
+    for path in NPC_BODY_BATCH_FILES:
+        pack = _read_json(path).get("records")
+        if not isinstance(pack, list):
+            raise CompletenessError("NPC body pack records malformed")
+        for rec in pack:
+            sid = rec.get("source_id")
+            if sid in seen or sid not in by_id:
+                raise CompletenessError(f"invalid or duplicate NPC body pack ID: {sid}")
+            seen.add(sid)
+            target = by_id[sid]
+            if (target.get("source_class") != "npcs"
+                    or target.get("body_review_status") != "UNMEASURED"
+                    or rec.get("body_review_status") != "REVIEWED"
+                    or rec.get("stable_source_id", target.get("stable_source_id")) != target.get("stable_source_id")):
+                raise CompletenessError(f"NPC body pack identity or status drift: {sid}")
+            revision, digest = rec.get("body_revision"), rec.get("body_hash")
+            if not revision and not digest:
+                unverified += 1
+                continue
+            if (not isinstance(revision, str) or not revision
+                    or not isinstance(digest, str) or len(digest) != 64
+                    or any(ch not in "0123456789abcdef" for ch in digest)):
+                raise CompletenessError(f"malformed NPC body receipt: {sid}")
+            for field in ("review_disposition", "semantic_status", "body_review_status",
+                          "driver_owners", "review_notes", "body_hash", "body_revision"):
+                if field not in rec:
+                    raise CompletenessError(f"NPC body receipt missing {field}: {sid}")
+                target[field] = rec[field]
+    return unverified
+
+
 def completeness_report(
     *,
     census_path: Path = DEFAULT_CENSUS,
@@ -179,6 +228,11 @@ def completeness_report(
     close = _read_json(close_path)
     body = _read_json(body_receipt_path)
     queue = _read_json(review_queue_path)
+    # Only the named historical queue has this exact committed overlay.
+    # Caller-supplied queues must reconcile independently.
+    unverified_npc_pack_receipts = (
+        _apply_verified_npc_ingest(queue) if review_queue_path.resolve() == DEFAULT_REVIEW_QUEUE.resolve() else 0
+    )
 
     meta = census.get("meta", {})
     collections = census.get("collections", [])
@@ -459,6 +513,8 @@ def completeness_report(
                 "unread_retained_core": body_unread,
                 "body_status_counts": dict(sorted(body_status_counts.items())),
                 "historical_checkpoint": body.get("historical_checkpoint"),
+                "npc_pack_rows_missing_body_hash_and_revision": unverified_npc_pack_receipts,
+                "hashed_body_receipts": hashed_body_receipts,
                 "rule": "Every retained source record needs a body-read receipt or explicit no-body/not-applicable disposition.",
             },
             "source_review_dispositions": {

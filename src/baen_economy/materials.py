@@ -235,6 +235,12 @@ def _run(r):
     eligible_owners=set(map(label,r["eligible_owners"]))
     need(eligible_owners and len(eligible_owners)==len(r["eligible_owners"]), "invalid consolidation perimeter")
     lots={}; seen=set(); recovery_seen=set(); history=[]; rolls=[]
+    from .industrial_contracts import ContractBook
+    contract_book=ContractBook()
+    registry=None
+    if "registry" in r:
+        from .industrial_registry import MaterialRegistry
+        registry=MaterialRegistry(r["registry"],opening_period,mode)
     cohorts={}
     for c in r["cohorts"]:
         key=label(c["id"]); need(key not in cohorts,"duplicate cohort")
@@ -245,6 +251,7 @@ def _run(r):
         need(cohorts[key]["reserve"]<=cohorts[key]["adults"],"cohort reserve exceeds census")
     def add(lot):
         need(lot.id not in lots,"duplicate lot id")
+        if registry is not None: registry.validate(lot)
         lots[lot.id]=lot
     for row in r["opening_lots"]:
         add(Lot.parse(row,opening_period,mode))
@@ -266,6 +273,7 @@ def _run(r):
         gross=paid=ZERO
         labor={}; recipe_usage={}; updated_cohorts=set()
         entries=[]
+        journal_start=len(contract_book.journal)
         start_quantities={k:v.quantity for k,v in lots.items()}
         changes={}
         def record(lid,delta):
@@ -468,6 +476,34 @@ def _run(r):
                 cut(lid,q,protected=prior.release in {"C3","Q"});record(lid,-q)
                 lot=Lot.parse(raw,period,mode,(lid,));add(lot);record(lot.id,q)
                 receipt["paid"]=cost(e)
+            elif op=="contract_open":
+                cid=label(e["contract_id"])
+                need("contract:"+cid not in seen,"duplicate contract identifier")
+                seen.add("contract:"+cid)
+                contract_book.add(e,period,eligible_owners)
+                receipt["paid"]=cost(e)
+            elif op=="contract_pay":
+                cleared=contract_book.pay(e)
+                gross+=cleared
+                receipt.update(cleared=cleared,paid=cost(e))
+            elif op=="contract_delivery":
+                lid=label(e["lot_id"])
+                def deliver(accepted,rejected):
+                    prior=cut(lid,accepted+rejected);record(lid,-accepted-rejected)
+                    if rejected:
+                        held=replace(prior,id=label(e["rejected_lot_id"]),release="Q",
+                                     grade="G0",quantity=rejected,reserved=rejected,
+                                     source=e["source"],parents=(lid,))
+                        add(held);record(held.id,rejected)
+                accepted,rejected,cleared=contract_book.delivery(e,lots[lid],deliver)
+                gross+=cleared
+                receipt.update(quantity=accepted,rejected=rejected,cleared=cleared,paid=cost(e))
+            elif op=="contract_refund":
+                contract_book.refund(e)
+                receipt["paid"]=cost(e)
+            elif op=="contract_close":
+                contract_book.close(e)
+                receipt["paid"]=cost(e)
             elif op=="expense":
                 receipt["paid"]=cost(e)
             elif op=="settled_service":
@@ -488,12 +524,18 @@ def _run(r):
               research_spend=money(ctrl["research_spend"]),new_commitment=money(ctrl["new_commitment"]),
               named_profit=money(ctrl["named_profit"]),controller_pass=boolean(ctrl["controller_pass"],"controller"))
         state={"lots":list(lots.values()),"cohorts":cohorts.copy(),"cash":cash}
+        if contract_book.contracts:
+            state["contracts"]=contract_book.snapshot(period)
+            state["customer_advance_escrow"]=sum((c.advance for c in contract_book.contracts.values()),ZERO)
+            state["contract_receivables"]=sum((c.receivable for c in contract_book.contracts.values()),ZERO)
+            state["contract_journal"]=contract_book.journal[journal_start:]
         body=json_safe(dict(period=period,parent_hash=parent_hash,entries=entries,financial=fin,state=state))
         body["state_hash"]=canonical_hash(body);parent_hash=body["state_hash"];history.append(body)
     result=json_safe(dict(schema=RESULT_SCHEMA,mode=mode,scope=scope,request_hash=request_hash,
                           periods=history,rolls=rolls,canonical=False,campaign_time_advanced=False,
                           ledger={"transaction_count":0,"posting_count":0,"postable":False},
                           notion={"write_attempted":False,"applied_count":0}))
+    if registry is not None: result["registry_coverage"]=registry.coverage()
     result["result_hash"]=canonical_hash(result)
     return result
 

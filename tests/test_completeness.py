@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
-from baen_economy.completeness import EXPECTED_DRIVER_REGISTRY, completeness_report
+from baen_economy.completeness import EXPECTED_DRIVER_REGISTRY, CompletenessError, completeness_report
 
 
 class CompletenessTests(unittest.TestCase):
@@ -25,31 +26,38 @@ class CompletenessTests(unittest.TestCase):
         self.assertEqual(queue["semantic_status_mismatches"], 0)
 
         self.assertFalse(semantic["pass"])
-        self.assertEqual(semantic["non_unknown"], 33)
-        self.assertEqual(semantic["unknown"], 1587)
+        self.assertEqual(semantic["non_unknown"], 1560)
+        self.assertEqual(semantic["unknown"], 60)
         self.assertEqual(semantic["new_source_mapped_ids"], 9)
         self.assertEqual(
             semantic["status_counts"],
-            {"CONFLICT": 5, "CONTEXT_ONLY": 2, "MISSING_DATA": 1, "SOURCE_MAPPED": 23, "SUPERSEDED": 2, "UNKNOWN": 1587},
+            {"CONFLICT": 17, "CONTEXT_ONLY": 559, "FUTURE": 49, "HISTORICAL": 24, "MISSING_DATA": 4, "SOURCE_MAPPED": 677, "SUPERSEDED": 230, "UNKNOWN": 60},
         )
 
         self.assertFalse(bodies["pass"])
         self.assertEqual(bodies["tracking_status"], "IN_PROGRESS")
-        self.assertEqual(bodies["reviewed_retained_core"], 23)
-        self.assertEqual(bodies["unread_retained_core"], 1597)
-        self.assertEqual(bodies["body_status_counts"], {"REVIEWED": 23, "UNMEASURED": 1597})
+        self.assertEqual(bodies["reviewed_retained_core"], 1560)
+        self.assertEqual(bodies["unread_retained_core"], 60)
+        self.assertEqual(bodies["body_status_counts"], {"REVIEWED": 1251, "NO_BODY_NOT_APPLICABLE": 309, "UNMEASURED": 60})
         self.assertEqual(bodies["historical_checkpoint"]["page_body_acquired_false"], 372)
+        self.assertEqual(bodies["npc_pack_rows_missing_body_hash_and_revision"], 60)
+        self.assertEqual(bodies["hashed_body_receipts"], 1251)
 
         self.assertFalse(dispositions["pass"])
-        self.assertEqual(dispositions["dispositioned"], 23)
-        self.assertEqual(dispositions["undispositioned"], 1597)
+        self.assertEqual(dispositions["dispositioned"], 1560)
+        self.assertEqual(dispositions["undispositioned"], 60)
         self.assertEqual(
             dispositions["disposition_counts"],
-            {"CONFLICT": 3, "ECONOMIC_CONTEXT": 2, "ECONOMIC_INPUT": 17, "MISSING_DATA": 1},
+            {"CONFLICT": 17, "ECONOMIC_CONTEXT": 123, "ECONOMIC_INPUT": 677, "FUTURE_ONLY": 49, "HISTORICAL_ONLY": 24, "MISSING_DATA": 4, "NON_ECONOMIC": 127, "NO_BODY_NOT_APPLICABLE": 309, "SUPERSEDED": 230},
         )
 
         self.assertFalse(report["coverage_claim_allowed"])
         self.assertFalse(report["canonical_execution_ready"])
+
+    def test_historical_completion_claim_with_property_hashes_is_refused(self):
+        old_receipt = Path(__file__).resolve().parents[1] / "recovery/SOURCE_BODY_REVIEW_RECEIPT_2026-09-18.json"
+        with self.assertRaisesRegex(CompletenessError, "reviewed count disagrees"):
+            completeness_report(body_receipt_path=old_receipt)
 
     def test_finite_driver_registry_is_present_and_still_blocked(self):
         report = completeness_report()

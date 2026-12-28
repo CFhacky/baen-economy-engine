@@ -166,7 +166,18 @@ class EmpireCloseTests(unittest.TestCase):
     def test_ratified_fleet_reconciles_deliveries_allocation_and_factory_bottlenecks(self):
         programme = load_close_recovery()["lanes"]["heavy_machinery"]["ratified_programme"]
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(programme, json.loads((root / "recovery/MACHINERY_PROGRAMME_2026-09-18.json").read_text()))
+        archived = json.loads((root / "recovery/MACHINERY_PROGRAMME_2026-09-18.json").read_text())
+        # A separately appended body-review proof corroborates the existing
+        # allocation; it does not revise the ratified machinery programme.
+        verification = archived.pop("source_body_verification")
+        self.assertEqual(programme, archived)
+        proof = verification["brickworks"]
+        queue = json.loads((root / "recovery/SOURCE_REVIEW_QUEUE_2026-09-18.json").read_text())["records"]
+        source, = [row for row in queue if row["source_id"] == proof["source_id"]]
+        self.assertEqual(source["body_review_status"], "REVIEWED")
+        self.assertEqual(source["body_revision"], proof["revision"])
+        self.assertEqual(source["body_hash"], proof["sha256"])
+        self.assertEqual(programme["allocation"]["Neverwinter_Brickworks"]["Stonebearer"], 4)
         for chassis, count in programme["day7_fleet"].items():
             self.assertEqual(sum(row[chassis] for row in programme["production_history"]), count)
             self.assertEqual(sum(row[chassis] for row in programme["allocation"].values()), count)
