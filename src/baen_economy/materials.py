@@ -71,7 +71,8 @@ def evidence(e, period, mode):
              "replay requires actual or historical observed evidence")
         need(at == period, "replay evidence must match the event/opening period")
     else:
-        need(ref.layer not in {EvidenceLayer.FUTURE_REFERENCE, EvidenceLayer.UNCONFIRMED},
+        need(ref.authority_class != AuthorityClass.UNCONFIRMED and
+             ref.layer not in {EvidenceLayer.FUTURE_REFERENCE, EvidenceLayer.UNCONFIRMED},
              "future or unconfirmed evidence cannot supply a preview quantity")
     return e
 
@@ -230,6 +231,7 @@ def _run(r):
     cash=Cash.parse(r["cash"]); policy=Policy.parse(r["policy"])
     evidence(r["opening_source"],opening_period,mode)
     evidence(r["policy_source"],opening_period,mode)
+    need(isinstance(r["eligible_owners"],list),"consolidation perimeter must be a list")
     eligible_owners=set(map(label,r["eligible_owners"]))
     need(eligible_owners and len(eligible_owners)==len(r["eligible_owners"]), "invalid consolidation perimeter")
     lots={}; seen=set(); recovery_seen=set(); history=[]; rolls=[]
@@ -287,7 +289,7 @@ def _run(r):
                 e["lot"]=dict(e["lot"],id=e["id"]+":lot")
                 generated.append(e)
         need(len(p["events"])+len(generated)<=10000,"period event limit exceeded")
-        for e in [*p["events"],*generated]:
+        for e,scheduled in [(e,False) for e in p["events"]]+[(e,True) for e in generated]:
             key=label(e["id"]);need(key not in seen,"duplicate receipt/event ID")
             seen.add(key); evidence(e["source"],period,mode); op=e["op"]
             receipt={"id":key,"op":op,"source":e["source"],"event_hash":canonical_hash(e)}
@@ -299,8 +301,15 @@ def _run(r):
                 if op=="harvest_rule":
                     need(mode=="preview","replay may not generate yield")
                     c=cohorts[e["cohort"]]
-                    need(not c["held"] and raw["site"]==c["site"] and raw["owner"]==c["owner"],
-                         "cohort held or wrong site/owner")
+                    need(raw["site"]==c["site"] and raw["owner"]==c["owner"],
+                         "wrong cohort site/owner")
+                    # A safety hold stops the affected scheduled collection, not the
+                    # rest of the economy. Explicit attempts remain invalid.
+                    if scheduled and c["held"]:
+                        receipt.update(status="held",quantity=ZERO,paid=ZERO)
+                        entries.append(receipt)
+                        continue
+                    need(not c["held"],"cohort held")
                     need(raw["renewable"] and not raw["living"],"harvest rule needs renewable detached output")
                     target=integer(e["target"],"target",3,30)
                     times=integer(e["collections"],"collections",1,60)
@@ -309,7 +318,9 @@ def _run(r):
                     need(fail<=ONE,"failure multiplier exceeds one")
                     q=ZERO
                     for n in range(times):
-                        coord=("materials",scope,request_hash,str(period),key,str(n))
+                        # Stable under an append-only planning horizon. The request
+                        # hash still binds inputs/results, but must not reroll a prior month.
+                        coord=("materials-v2",scope,str(period),key,str(n))
                         dice=[_die(sides=6,seed=seed,coordinate=(*coord,str(j))) for j in range(3)]
                         outcome=classify_3d6(total=sum(dice),effective_target=target)
                         face=_die(sides=6,seed=seed,coordinate=(*coord,"yield"))
@@ -325,7 +336,7 @@ def _run(r):
                 need(lot.quantity>ZERO or op=="harvest_rule","empty receipt")
                 if op=="recover":
                     need(not lot.living and not lot.renewable,"finite recovery must be nonliving and finite")
-                    rec=(label(e["recovery_record"]),lot.family,lot.unit)
+                    rec=(label(e["recovery_record"]),lot.family)
                     need(rec not in recovery_seen,"duplicate finite recovery record")
                     recovery_seen.add(rec)
                 if op.startswith("harvest"):
@@ -340,7 +351,8 @@ def _run(r):
                 c=cohorts[e["cohort"]]
                 need(e["cohort"] not in updated_cohorts,"cohort already updated this period")
                 updated_cohorts.add(e["cohort"])
-                need(not c["held"],"held cohort cannot be advanced")
+                need(not c["held"] or mode=="replay",
+                     "held cohort cannot be advanced in a forecast; observed census may be recorded")
                 laid=integer(e["laid"],"laid")
                 hatched=integer(e["hatched"],"hatched")
                 matured=integer(e["matured"],"matured")
@@ -361,6 +373,22 @@ def _run(r):
                 c["held"]=boolean(e["held"],"held")
                 if not c["held"]: label(e["independent_assay"])
                 receipt["paid"]=cost(e)
+            elif op=="transfer":
+                lid=label(e["lot_id"]); prior=lots[lid]
+                q=num(e["quantity"],positive=True); destination=label(e["destination_site"])
+                label(e["transport_receipt"])
+                need(e["unit"]==prior.unit and destination!=prior.site and not prior.living,
+                     "invalid transfer unit, destination or living stock")
+                if prior.release in {"C2","C3","C4","Q"}: label(e["authorization"])
+                protected=prior.release in {"C3","C4","Q"}
+                cut(lid,q,protected=protected);record(lid,-q)
+                # Title and classification follow the material. Transit is an
+                # evidenced receipt, not a sale or an assumed source of supply.
+                moved=replace(prior,id=label(e["new_lot_id"]),site=destination,
+                              quantity=q,reserved=q if protected else ZERO,
+                              source=e["source"],parents=(lid,))
+                add(moved);record(moved.id,q)
+                receipt.update(quantity=q,paid=cost(e))
             elif op in {"reserve","consume","discard","sale","internal_issue"}:
                 lid=label(e["lot_id"]);lot=lots[lid];q=num(e["quantity"],positive=True)
                 need(e["unit"]==lot.unit,"unit mismatch")
@@ -386,6 +414,7 @@ def _run(r):
                 else:
                     need(not lot.living,"living stock cannot be consumed or discarded as material")
                     protected=lot.release in {"C3","C4","Q"}
+                    if lot.release=="C2": label(e["authorization"])
                     if protected:
                         need(op!="consume" or lot.release=="C3","sealed/quarantine material not consumable")
                         label(e["authorization"])
@@ -434,7 +463,9 @@ def _run(r):
                 need(raw["family"]==prior.family and raw["unit"]==prior.unit and raw["owner"]==prior.owner
                      and raw["site"]==prior.site and raw["flow"]==prior.flow
                      and raw["renewable"]==prior.renewable and not raw["living"],"reclassification changed material identity")
-                cut(lid,q,protected=True);record(lid,-q)
+                # A grade or release-class assay is not authority to empty
+                # ordinary operational or contractual reservations.
+                cut(lid,q,protected=prior.release in {"C3","Q"});record(lid,-q)
                 lot=Lot.parse(raw,period,mode,(lid,));add(lot);record(lot.id,q)
                 receipt["paid"]=cost(e)
             elif op=="expense":

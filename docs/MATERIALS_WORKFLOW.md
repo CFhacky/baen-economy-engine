@@ -9,7 +9,8 @@ bundled. Use this locally with authorized input sources.
 
 ```sh
 PYTHONPATH=src python -m baen_economy.materials fixtures/materials/synthetic-two-month.json
-PYTHONPATH=src python -m unittest discover -s tests -p 'test_materials.py' -v
+PYTHONPATH=src python -m unittest discover -s tests -p 'test_materials*.py' -v
+PYTHONPATH=src python -m unittest discover -s tests -p 'test_stockflow.py' -v
 ```
 
 The installed command is `baen-materials REQUEST [--output NEW_FILE]`.
@@ -17,8 +18,12 @@ The CLI refuses overwriting an existing result. It returns all period states,
 dice faces, quantities, financial closures and hashes. All quantities and money
 are exact decimal strings (money has at most two fractional digits). Periods are
 consecutive caller-supplied integer indices, not real dates or an instruction to
-advance a campaign. Store the original request with its result; hashes are
-integrity identifiers, not signatures or proof of provenance.
+advance a campaign. Store the original request with its result; hashes are integrity identifiers,
+not signatures or proof of provenance. Dice coordinates are stable when
+future periods are appended to a fixed seed and scope (event ID, period and
+collection must be unchanged). This fixes the original preview coordinate
+scheme: older preview dice are not to be silently recomputed. Historical
+replays are still roll-free.
 
 ## Material registry
 
@@ -37,7 +42,10 @@ codes are configurable campaign vocabulary, interpreted here as:
   processed; Q cannot be directly consumed or sold.
 - No stock lot produces more stock automatically. A renewable, detached
   collection may use an explicitly recurring harvest rule; a finite recovery
-  is one-off and must carry its unique record. Processing debits inputs and
+  is one-off and must carry its unique record/family combination, regardless of quantity unit.
+Aggregate one specimen's same-family recoveries into a single receipt;
+different anatomical families may reference the same recovery record.
+Processing debits inputs and
   records parent lot IDs on outputs. Any lowering of release class needs a
   separate authorization and independent assay. Units cannot be silently
   changed within a lot; recipe coefficients are supplied in declared units.
@@ -62,22 +70,34 @@ Operations:
 - harvest_rule: count unreserved adults at the matching owner/site; per-adult
   output times a defined d6 factor; 3d6 target and failure multiplier supplied
   by the caller. Recurring harvest rules run after the period's explicit
-  events; no recurrence in historical replay.
+  events; no recurrence in historical replay. A held scheduled collection
+  yields a held receipt with no quantity, charge or roll; unrelated business
+  proceeds. Explicit attempts to harvest held cohorts still fail.
 - cohort_update: recorded laid/hatched/matured/egg_loss/juvenile_loss/loss
   and reserve; stages cannot debit more than their opening census; one update
   per cohort per period. Cohort hold/release needs authorization and an assay
-  for release. Held cohorts cannot be advanced or harvested through a linked
-  rule. Real breeding maturation, ecology, diet, sex-specific fecundity, ward
+  for release. Held cohorts cannot be advanced in a preview or harvested through
+  a linked rule. Observed census changes during a hold are allowed in replay
+  so mortality is not erased. Real breeding maturation, ecology, diet, sex-specific fecundity, ward
   checks and location-specific hazards must be independently specified and
   authorized; this release does not invent them.
 - reserve, consume, discard, sale, internal_issue: quantity in lot unit.
   Sale records a unique accepted and fully settled contract, buyer and unit
   price. No living/strategic/sealed/quarantined commercial release.
+  Controlled C2 internal consumption, issue or disposal needs authorization.
+- transfer: confirmed same-owner delivery between sites; provide lot_id, unit,
+  quantity, destination_site, new_lot_id and transport_receipt. Controlled,
+  strategic, sealed or quarantined transfers require authorization; protected
+  lots retain all restrictions and reserves. Living stock is not transferable
+  by this operation. The source lot is debited, the destination lot has parent
+  provenance, and no cash revenue is created.
 - process: site, recipe, qualification, batches, batch_cap, labor_per_batch,
   labor_available, input/output quantities per batch. Aggregate recipe
   capacity and site labor checked across all events in a period.
 - reclassify: creates a distinct lot with the same identity/unit/site/owner,
   parent reference, existing quantity debit and assay/authorization.
+  Reclassification cannot debit contractual/operational reservations on
+  C0/C1/C2. Authorized assay/release of C3/Q remains an explicit exception.
 - expense, settled_service: explicit actual costs and external cleared
   service receipts. No inferred demand, orders, deposit or partial payment
   recognition. Settlement is recorded only once. Supplier/refund/advance
@@ -102,3 +122,12 @@ accounts, advances, inventory valuation, source signatures, authorizations,
 wards, staged biology, narrative and canonical archival approval as separate
 source/GM duties. Until those interfaces are accepted, this is a source-bound
 calculation and validation engine, not an autonomous campaign simulator.
+
+## Acceptance and release gates
+
+See [Materials acceptance contract](MATERIALS_ACCEPTANCE.md). All automated
+fixtures are synthetic. They do not certify species schedules or the live
+campaign's books. For a later batch, re-run a frozen append-only preview
+request, not a purported canonical checkpoint. A cross-request durable
+continuation adapter with transaction identity and source reconciliation
+remains required before unattended monthly campaign posting.
