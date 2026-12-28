@@ -23,6 +23,13 @@ SCIPY_VERSION = "1.17.0"
 MAX_COEFFICIENT = 10**9
 MAX_VARIABLES = 200
 MAX_ORDERS = 1000
+# SciPy 1.17.0's bundled HiGHS presolve has returned suboptimal integer
+# plans and crashed on valid small models. Do not enable it until a new
+# pinned solver is independently qualified. A timed-out solve fails closed.
+SOLVER_TIME_LIMIT_SECONDS = 60
+SOLVER_OPTIONS = {"mip_rel_gap": 0.0, "presolve": False,
+                  "time_limit": SOLVER_TIME_LIMIT_SECONDS}
+SOLVER_REPORTED_OPTIMAL = "solver_reported_optimal"
 
 
 def _solver():
@@ -47,6 +54,22 @@ def _integer_row(values: list[Decimal]) -> list[int]:
     need(all(abs(i) <= MAX_COEFFICIENT for i in ints),
          "optimizer exact coefficient range too large; use a justified coarser unit")
     return ints
+
+
+def _upper_row(coefficients, rhs, upper):
+    """Encode an exact <= row with a safe RHS bound; omit trivial zero rows.
+
+    Variables are nonnegative and bounded. A capacity above the largest
+    possible activity is equivalent to that largest activity. Clip before
+    common decimal scaling so a huge unused balance cannot blow up the row.
+    Negative coefficients (inflow/minimum order links) contribute zero to the
+    activity maximum. Never clip an objective equality or a variable bound.
+    """
+    if not any(coefficients):
+        need(rhs >= ZERO, "optimizer infeasible all-zero constraint")
+        return None
+    maximum = sum((max(ZERO,c)*limit for c,limit in zip(coefficients,upper)),ZERO)
+    return _integer_row([*coefficients,min(rhs,maximum)])
 
 
 def _product(raw):
@@ -161,14 +184,15 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_o
     lhs=[]; rhs=[]
     for k in keys:
         row=[use.get(k,ZERO) for use in measures]
-        encoded=_integer_row(row+[capacities[k]])
-        lhs.append(encoded[:-1]);rhs.append(encoded[-1])
+        encoded=_upper_row(row, capacities[k], upper)
+        if encoded is not None:
+            lhs.append(encoded[:-1]);rhs.append(encoded[-1])
     objective_int=_integer_row(objectives)
     result=milp(c=-np.asarray(objective_int,dtype=float),
                 integrality=np.ones(len(templates),dtype=int),
                 bounds=Bounds(np.zeros(len(templates)),np.asarray(upper,dtype=float)),
-                constraints=LinearConstraint(np.asarray(lhs,dtype=float), -np.inf, np.asarray(rhs,dtype=float)),
-                options={"mip_rel_gap":0.0})
+                constraints=LinearConstraint(np.asarray(lhs,dtype=float), -np.inf, np.asarray(rhs,dtype=float)) if lhs else None,
+                options=dict(SOLVER_OPTIONS))
     need(result.success and result.status==0 and result.x is not None,"upstream optimizer did not establish a solution")
     counts=[]
     for raw,limit in zip(result.x,upper):
@@ -186,7 +210,8 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_o
     verified=run_materials(execution)
     body={"schema":"tnp.economy.production-plan/1", "mode":"preview", "canonical":False,
           "solver":{"implementation":"scipy.optimize.milp/HiGHS", "version":scipy.__version__,
-                    "status":"numerically_optimal", "exact_feasibility":True,
+                    "status":SOLVER_REPORTED_OPTIMAL, "exact_feasibility":True,
+                    "presolve":False, "time_limit_seconds":SOLVER_TIME_LIMIT_SECONDS,
                     "exact_global_optimality_proof":False},
           "planned_batches":{t["event"]["id"]:n for t,n in zip(templates,counts)},
           "objective":sum((Decimal(n)*v for n,v in zip(counts,objectives)),ZERO),

@@ -85,7 +85,7 @@ def _actual_schema(db: sqlite3.Connection) -> dict[tuple[str, str], str]:
         (kind, name): sql
         for kind, name, sql in db.execute(
             "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL "
-            "AND name NOT LIKE 'sqlite_%'"
+            "AND substr(name,1,7) <> 'sqlite_'"
         )
     }
 
@@ -184,6 +184,10 @@ def _verify(db: sqlite3.Connection, *, expected_close: str | None = None,
     proposed extension, but nothing is inserted until all existing rows
     reproduce exactly. Duplicate-identity checks still span all periods.
     """
+    # Confirm the schema under the same transaction snapshot as the rows;
+    # a second connection must not race the initial connection-time check.
+    _need(_actual_schema(db) == _schema_objects(),
+          "materials store schema or append-only protections changed")
     meta = db.execute("SELECT singleton,version,kind,opening_hash FROM metadata").fetchall()
     _need(len(meta)==1 and meta[0][:3]==(1,1,"materials_preview_replay"),
           "materials store identity missing or malformed")
@@ -240,12 +244,62 @@ def _verify(db: sqlite3.Connection, *, expected_close: str | None = None,
 
 
 def _insert(db, seq, parent, request, result):
-    db.execute("INSERT INTO versions VALUES(?,?,?,?,?,?,?)",
-               (seq,parent,_close(result),canonical_dumps(request),canonical_hash(request),
-                canonical_dumps(result),result["result_hash"]))
+    row = (seq,parent,_close(result),canonical_dumps(request),canonical_hash(request),
+           canonical_dumps(result),result["result_hash"])
+    db.execute("INSERT INTO versions VALUES(?,?,?,?,?,?,?)", row)
+    # An execution without an exception is not proof of persistence:
+    # SQLite can suppress an INSERT using RAISE(IGNORE).
+    actual = db.execute("SELECT * FROM versions ORDER BY seq DESC LIMIT 1").fetchone()
+    count = db.execute("SELECT COUNT(*) FROM versions").fetchone()[0]
+    _need(actual == row and count == seq, "persisted version head mismatch")
 
 
-def initialize(path: Path | str, request: dict[str, Any]) -> dict:
+def _write_anchor_file(path: Path | str | None, body: dict) -> None:
+    """Optionally durably stage a candidate anchor before committing the DB.
+
+    Exclusive creation prevents replacement of a trusted prior anchor. A
+    staged file alone never proves commit: verify/recover the journal after
+    interruption, using the retained prior and exact request.
+    """
+    if path is None:
+        return
+    path = Path(path)
+    raw = (canonical_dumps(dict(body, candidate=True)) + "\n").encode("ascii")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(raw)
+            file.flush()
+            os.fsync(file.fileno())
+        # Persist the directory entry as well on platforms exposing a
+        # directory fd. Windows supports fsync of the file itself.
+        if hasattr(os, "O_DIRECTORY"):
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _stage_v1_anchor(path, result):
+    _write_anchor_file(path, dict(close_hash=_close(result), result_hash=result["result_hash"]))
+
+
+def _emit_result(parser, result):
+    # ASCII escaping is independent of console encoding (including cp1252).
+    # Flush before returning so a failure on redirected output is explicit.
+    try:
+        print(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False), flush=True)
+    except OSError:
+        parser.exit(2, "journal output failed; write may already be committed; "
+                    "use the retained prior anchor and exact input with recover/recover-init "
+                    "or verify a previously staged --anchor-file candidate.\n")
+
+
+def initialize(path: Path | str, request: dict[str, Any], *, anchor_file=None) -> dict:
     """Create a new journal from an explicitly supplied preview/replay opening."""
     path = Path(path)
     result = run_materials(request)   # Unfunded/unsupported opening leaves no file.
@@ -262,6 +316,7 @@ def initialize(path: Path | str, request: dict[str, Any]) -> dict:
             db.execute("INSERT INTO metadata VALUES(1,1,'materials_preview_replay',?)",
                        (canonical_hash(_opening(request)),))
             _insert(db,1,None,request,result)
+            _stage_v1_anchor(anchor_file, result)
             db.execute("COMMIT")
         finally:
             db.close()
@@ -290,7 +345,7 @@ def verify(path: Path | str, expected_close: str | None = None, *,
 
 
 def append(path: Path | str, expected_close: str, periods: list[dict], *,
-           expected_result_hash: str | None = None) -> dict:
+           expected_result_hash: str | None = None, anchor_file=None) -> dict:
     """Continue a committed close without accepting duplicate or historical receipts."""
     _need(isinstance(periods, list) and bool(periods), "append requires new periods")
     db = _connect(Path(path))
@@ -301,10 +356,46 @@ def append(path: Path | str, expected_close: str, periods: list[dict], *,
             db, expected_close=expected_close, expected_result_hash=expected_result_hash,
             future_periods=periods)
         _insert(db,seq+1,previous_close,request,result)
+        _stage_v1_anchor(anchor_file, result)
         db.execute("COMMIT")
         return result
     finally:
         db.close()  # No commit on error: SQLite rolls back the transaction.
+
+
+def recover(path: Path | str, expected_close: str, periods: list[dict], *,
+            expected_result_hash: str) -> dict:
+    """Recover an append's lost output, proving its exact intended final version.
+
+    Both externally retained V1 anchors are mandatory: the physical close
+    alone does not bind all prior request metadata. Never recover from an
+    arbitrary internally consistent tail.
+    """
+    _need(type(periods) is list and bool(periods), "recover requires intended new periods")
+    _need(type(expected_close) is str and type(expected_result_hash) is str,
+          "recover requires both prior close and result hash")
+    with closing(_connect(Path(path))) as db:
+        db.execute("BEGIN")
+        head_request, result, seq, _ = _verify(db)
+        _need(seq > 1, "no appended version to recover")
+        prior = db.execute("SELECT close_hash,result_hash,request_json FROM versions WHERE seq=?",
+                           (seq-1,)).fetchone()
+        _need(prior is not None and prior[:2] == (expected_close,expected_result_hash),
+              "stale or wrong retained prior anchors")
+        prefix_count = len(_request_from_json(prior[2])["periods"])
+        _need(canonical_dumps(head_request["periods"][prefix_count:]) == canonical_dumps(periods),
+              "committed tail does not equal intended append packet")
+        return result
+
+
+def recover_init(path: Path | str, request: dict) -> dict:
+    """Recover lost initialization output from the independently retained request."""
+    with closing(_connect(Path(path))) as db:
+        db.execute("BEGIN")
+        head_request, result, seq, _ = _verify(db)
+        _need(seq == 1 and canonical_dumps(head_request) == canonical_dumps(request),
+              "committed journal does not equal intended opening request")
+        return result
 
 
 def main() -> int:
@@ -313,11 +404,21 @@ def main() -> int:
     init = subparsers.add_parser("init")
     init.add_argument("store", type=Path)
     init.add_argument("request", type=Path)
+    init.add_argument("--anchor-file", type=Path, help="exclusive durable candidate anchor before commit")
     add = subparsers.add_parser("append")
     add.add_argument("store", type=Path)
     add.add_argument("expected_close")
     add.add_argument("periods", type=Path, help="JSON array containing future periods only")
     add.add_argument("--expected-result-hash")
+    add.add_argument("--anchor-file", type=Path, help="exclusive durable candidate anchor before commit")
+    rec = subparsers.add_parser("recover")
+    rec.add_argument("store", type=Path)
+    rec.add_argument("expected_close")
+    rec.add_argument("periods", type=Path)
+    rec.add_argument("--expected-result-hash", required=True)
+    rec_init = subparsers.add_parser("recover-init")
+    rec_init.add_argument("store", type=Path)
+    rec_init.add_argument("request", type=Path)
     check = subparsers.add_parser("verify")
     check.add_argument("store", type=Path)
     check.add_argument("--expected-close")
@@ -325,17 +426,25 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "init":
-            result = initialize(args.store,json.loads(args.request.read_text(encoding="utf-8")))
+            result = initialize(args.store,json.loads(args.request.read_text(encoding="utf-8")),
+                                anchor_file=args.anchor_file)
         elif args.command == "append":
             result = append(args.store,args.expected_close,
                             json.loads(args.periods.read_text(encoding="utf-8")),
-                            expected_result_hash=args.expected_result_hash)
+                            expected_result_hash=args.expected_result_hash,
+                            anchor_file=args.anchor_file)
+        elif args.command == "recover":
+            result = recover(args.store,args.expected_close,
+                             json.loads(args.periods.read_text(encoding="utf-8")),
+                             expected_result_hash=args.expected_result_hash)
+        elif args.command == "recover-init":
+            result = recover_init(args.store,json.loads(args.request.read_text(encoding="utf-8")))
         else:
             result = verify(args.store,args.expected_close,
                             expected_result_hash=args.expected_result_hash)
     except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
         parser.exit(2,f"materials-store: {exc}\n")
-    print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+    _emit_result(parser, result)
     return 0
 
 

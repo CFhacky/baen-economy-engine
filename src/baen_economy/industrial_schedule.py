@@ -501,9 +501,16 @@ def _solve(cols, rows):
 
     def encode(objective, model_rows):
         rr, cc, values, upper = [], [], [], []
-        for index, (rhs, coeff) in enumerate(model_rows.values()):
-            idx = sorted(coeff)
-            encoded = production_planner._integer_row([coeff[i] for i in idx] + [rhs])
+        for key, (rhs, coeff) in model_rows.items():
+            idx = sorted(i for i,v in coeff.items() if v)
+            if key[0] in {"utility", "cost"} and idx:
+                # Exact objective locks are not capacity bounds.
+                encoded = production_planner._integer_row([coeff[i] for i in idx] + [rhs])
+            else:
+                encoded = production_planner._upper_row([coeff[i] for i in idx],rhs,[cols[i]["upper"] for i in idx])
+            if encoded is None:
+                continue
+            index = len(upper)
             for i, val in zip(idx, encoded[:-1]):
                 if val:
                     rr.append(index); cc.append(i); values.append(val)
@@ -513,8 +520,8 @@ def _solve(cols, rows):
                         shape=(len(upper), n)).tocsc()
         result = milp(c=np.asarray(production_planner._integer_row(objective), dtype=float),
                       integrality=np.ones(n, dtype=int), bounds=bounds,
-                      constraints=LinearConstraint(mat, -np.inf, np.asarray(upper, dtype=float)),
-                      options={"mip_rel_gap": 0.0})
+                      constraints=LinearConstraint(mat, -np.inf, np.asarray(upper, dtype=float)) if upper else None,
+                      options=dict(production_planner.SOLVER_OPTIONS))
         need(result.success and result.status == 0 and result.x is not None,
              "industrial schedule infeasible or upstream optimizer did not establish optimum")
         need(len(result.x) == n, "invalid industrial optimizer solution size")
@@ -780,7 +787,8 @@ def plan_industrial_schedule(materials_request, scenario):
                 "opening_available_lots": data["lots"],
                 "opening_protected_claims": data["obligations"],
                 "solver": {"implementation": "scipy.optimize.milp/HiGHS", "version": version,
-                           "status": "numerically_optimal" if cols else "trivial_no_variables",
+                           "status": production_planner.SOLVER_REPORTED_OPTIMAL if cols else "trivial_no_variables",
+                           "presolve": False, "time_limit_seconds": production_planner.SOLVER_TIME_LIMIT_SECONDS,
                            "optimization_invoked": bool(cols), "exact_feasibility": True,
                            "independent_chronological_reconciliation": True,
                            "exact_global_optimality_proof": False,

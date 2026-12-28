@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "baen-economy-engine"
-version = "0.3.0"
+version = "0.3.1"
 description = "Fail-closed monthly economy engine for The New Path / Baen Empire. HTTP JSON API for other apps."
 requires-python = ">=3.11"
 dependencies = []

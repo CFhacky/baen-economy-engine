@@ -61,8 +61,9 @@ def _solve(columns, caps):
     matrix, upper = [], []
     for key in keys:
         coeffs = [c["use"].get(key,ZERO) for c in columns]
-        row = production_planner._integer_row(coeffs+[caps[key]])
-        matrix.append(row[:-1]); upper.append(row[-1])
+        row = production_planner._upper_row(coeffs,caps[key],[c["upper"] for c in columns])
+        if row is not None:
+            matrix.append(row[:-1]); upper.append(row[-1])
     utility = [col["utility"] for col in columns]
     costs = [col["cost"] for col in columns]
     ui = production_planner._integer_row(utility)
@@ -74,8 +75,8 @@ def _solve(columns, caps):
         result = milp(c=np.asarray(objective,dtype=float), integrality=binaries,
                       bounds=bounds, constraints=LinearConstraint(
                           np.asarray(rows,dtype=float),np.asarray(lower,dtype=float),
-                          np.asarray(high,dtype=float)),
-                      options={"mip_rel_gap":0.0})
+                          np.asarray(high,dtype=float)) if rows else None,
+                      options=dict(production_planner.SOLVER_OPTIONS))
         need(result.success and result.status==0 and result.x is not None,
              "joint upstream optimizer did not establish a solution")
         need(len(result.x)==n, "joint optimizer returned wrong number of variables")
@@ -98,7 +99,12 @@ def _solve(columns, caps):
     # Very fine units or huge utility may exceed the audited coefficient range;
     # reject instead of reporting a numerically unreliable cost optimum.
     if any(ci):
-        second = solve(ci,matrix+[row[:-1]],[-np.inf]*len(matrix)+[row[-1]],upper+[row[-1]])
+        # Avoid a redundant zero equality as well. Objective locks are exact
+        # and not clipped with resource-row bounds.
+        lock = bool(any(utility))
+        second = solve(ci,matrix+([row[:-1]] if lock else []),
+                       [-np.inf]*len(matrix)+([row[-1]] if lock else []),
+                       upper+([row[-1]] if lock else []))
         need(sum((x*v for x,v in zip(second,utility)),ZERO)==best,
              "joint optimizer altered primary utility during cost minimization")
         need(sum((x*v for x,v in zip(second,costs)),ZERO)<=sum((x*v for x,v in zip(first,costs)),ZERO),
@@ -345,7 +351,9 @@ def _plan(r, candidates, production_demand, demands, offers, controls, weights, 
                           controls=controls,procurement_weights=raw_weights,existing_orders=existing,
                           make_or_buy=alternatives)),
                       solver=dict(implementation="scipy.optimize.milp/HiGHS",version=version,
-                                  status="numerically_optimal",exact_feasibility=True,
+                                  status=production_planner.SOLVER_REPORTED_OPTIMAL if columns else "trivial_no_variables",
+                                  optimization_invoked=bool(columns),exact_feasibility=True,
+                                  presolve=False,time_limit_seconds=production_planner.SOLVER_TIME_LIMIT_SECONDS,
                                   exact_global_optimality_proof=False,
                                   objective="maximize supplied utility, then minimize process cost plus purchase commitments"),
                       objective=utility,planned_batches=batches,procurement=sourcing,

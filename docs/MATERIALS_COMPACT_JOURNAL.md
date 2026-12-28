@@ -56,6 +56,41 @@ cumulative result. Audit defaults to a small summary; `--include-receipts`
 returns the entire reconstructed receipt/dice history. The old JSON result
 schema is unchanged; a compact result is intentionally a distinct schema.
 
+### Recover a lost command result
+
+Retain the prior external anchor and exact intended period packet until the
+new checkpoint is independently verified. JSON is ASCII-escaped on stdout
+(including redirected Windows cp1252), preserving Unicode on parsing. If
+stdout fails after COMMIT, its nonzero exit is not proof of rollback.
+
+All mutating compact CLI operations accept `--anchor-file NEW_PRIVATE_PATH`
+to stage a durable candidate anchor before COMMIT. The file is exclusively
+created and flushed/fsynced; its directory is synced where supported.
+Failure to write it prevents the transaction from committing. The
+`"candidate":true` marker means it is not proof of commit; verify the
+resulting journal with its anchor before promoting it to the external
+register. Keep the previous trusted anchor separate.
+
+```sh
+python -m baen_economy.materials_compact_store init journal.sqlite opening.json --anchor-file first-candidate.json
+python -m baen_economy.materials_compact_store append journal.sqlite PRIOR_ANCHOR new-periods.json --anchor-file next-candidate.json
+# If stdout failed and no candidate file was retained:
+python -m baen_economy.materials_compact_store recover journal.sqlite PRIOR_ANCHOR new-periods.json
+python -m baen_economy.materials_compact_store recover-init journal.sqlite opening.json
+```
+
+The read-only `recover` independently replays the complete journal and
+reconstructs the checkpoint at the end of the claimed retained prefix.
+It refuses an incorrect prior anchor or any difference between the exact
+committed suffix and the intended packet, and returns the recovered anchor
+and extension receipts only. `recover-init` requires the exact original
+retained opening and all initial period inputs. It does not create an
+unearned external trust assertion. If a candidate file survives a crash
+before COMMIT, verify will refuse its uncommitted anchor; preserve the
+trusted prior and intended packet and determine whether the append committed
+before retrying. Never bypass stale-anchor verification to recover a lost
+result.
+
 An existing V1 journal can be independently audited, copied, and then
 extended without mutating the original. Retain the exact earlier full
 result hash as well as the closing state hash:

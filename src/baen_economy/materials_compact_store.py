@@ -186,12 +186,21 @@ def _write_segment(db, opening_hash, periods, result, state, seq, chain_hash, ca
     else:
         db.execute("UPDATE checkpoint SET seq=?,state_json=?,state_hash=?,anchor=? WHERE singleton=1",
                    (last[0], raw, sh, anchor))
+    # A trigger can silently ignore an INSERT/UPDATE. Verify actual rows and
+    # the complete new checkpoint inside the transaction, before COMMIT.
+    persisted=db.execute("SELECT * FROM periods WHERE seq>? ORDER BY seq", (seq,)).fetchall()
+    heads=db.execute("SELECT * FROM checkpoint").fetchall()
+    need(persisted==rows and heads==[(1,last[0],raw,sh,anchor)] and
+         db.execute("SELECT COUNT(*) FROM periods").fetchone()[0]==last[0],
+         "persisted compact period or checkpoint head mismatch")
     return anchor
 
 
 def _read(db, expected_anchor=None):
     # Do not filter the singleton key: even an ignored extra row is invalid
     # journal structure, and a restored SQL trigger cannot prove none exist.
+    # Repeat the connection-time guard against the actual transaction snapshot.
+    need(v1._actual_schema(db) == _schema_objects(), "compact journal schema or protections changed")
     meta = db.execute("SELECT singleton,schema,opening_json,opening_hash,calculator_hash "
                       "FROM metadata LIMIT 2").fetchall()
     need(len(meta)==1 and meta[0][:2]==(1,SCHEMA), "invalid compact opening singleton")
@@ -243,7 +252,11 @@ def _output(operation, state, seq, anchor, calc, *, result=None, audited=False,
                 rolls=(result["rolls"] if result is not None else rolls or []))
 
 
-def _create(path, opening, periods, result, state):
+def _stage_anchor_file(path, state, anchor):
+    v1._write_anchor_file(path, dict(anchor=anchor, period=state["period"], close_hash=state["close_hash"]))
+
+
+def _create(path, opening, periods, result, state, *, anchor_file=None):
     try:
         fd=os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600)
         os.close(fd)
@@ -256,6 +269,7 @@ def _create(path, opening, periods, result, state):
             raw=canonical_dumps(opening); oh=digest(raw); calc=calculator_hash()
             db.execute("INSERT INTO metadata VALUES(1,?,?,?,?)", (SCHEMA,raw,oh,calc))
             anchor=_write_segment(db,oh,periods,result,state,0,_genesis(oh),calc)
+            _stage_anchor_file(anchor_file,state,anchor)
             db.execute("COMMIT")
         return _output("initialize",state,len(periods),anchor,calc,result=result,audited=True)
     except BaseException:
@@ -263,16 +277,16 @@ def _create(path, opening, periods, result, state):
         raise
 
 
-def initialize(path, request):
+def initialize(path, request, *, anchor_file=None):
     """Validate a new declarative opening and compute its first segment."""
     need(type(request) is dict and type(request.get("periods")) is list, "invalid material request")
     opening={k:v for k,v in request.items() if k!="periods"}
     periods=request["periods"]
     result,state=_segment(opening,periods)
-    return _create(Path(path),opening,periods,result,state)
+    return _create(Path(path),opening,periods,result,state,anchor_file=anchor_file)
 
 
-def append(path, expected_anchor, periods):
+def append(path, expected_anchor, periods, *, anchor_file=None):
     """Fast append; caller MUST supply independently retained prior anchor."""
     _hash_string(expected_anchor)
     need(type(periods) is list and 1<=len(periods)<=MAX_APPEND_PERIODS, "invalid append period count")
@@ -283,23 +297,36 @@ def append(path, expected_anchor, periods):
         need(seq+len(periods)<=MAX_TOTAL_PERIODS, "compact journal horizon exceeded")
         result, next_state=_segment(opening,periods,state)
         anchor=_write_segment(db,oh,periods,result,next_state,seq,chain,calc)
+        _stage_anchor_file(anchor_file,next_state,anchor)
         db.execute("COMMIT")
         return _output("append",next_state,seq+len(periods),anchor,calc,result=result,authenticated=True)
 
 
-def _audit(db, read, expected_anchor, include_receipts):
+def _audit(db, read, expected_anchor, include_receipts, *, prefix_anchor=None):
     opening,oh,stored,seq,chain,anchor,calc=read
     audit_state=None
     audit_chain=_genesis(oh)
     all_periods=[]; all_rolls=[]
     cursor=db.execute("SELECT * FROM periods ORDER BY seq")
     offset=0
-    while rows:=cursor.fetchmany(AUDIT_BATCH):
+    # Recovery independently recomputes the prior checkpoint in the same
+    # replay, stopping a batch exactly at the externally anchored boundary.
+    while True:
+        size=AUDIT_BATCH
+        if prefix_anchor is not None and offset<prefix_anchor[0]:
+            size=min(size,prefix_anchor[0]-offset)
+        rows=cursor.fetchmany(size)
+        if not rows:
+            break
         inputs=[_decode(row[2],row[3]) for row in rows]
         result,audit_state=_segment(opening,inputs,audit_state)
         reproduced=list(_rows(inputs,result,offset,audit_chain))
         need(reproduced==rows,"historical receipt or dice does not reproduce")
         offset+=len(rows); audit_chain=reproduced[-1][7]
+        if prefix_anchor is not None and offset==prefix_anchor[0]:
+            prior=_anchor(oh,offset,audit_chain,audit_state["close_hash"],
+                          canonical_hash(audit_state),calc)
+            need(prior==prefix_anchor[1], "stale or wrong retained prior checkpoint anchor")
         if include_receipts:
             all_periods.extend(result["periods"]); all_rolls.extend(result["rolls"])
     need(offset==seq and audit_chain==chain and canonical_dumps(audit_state)==canonical_dumps(stored),
@@ -320,7 +347,52 @@ def verify(path, expected_anchor=None, *, include_receipts=False):
         return _audit(db,_read(db,expected_anchor),expected_anchor,include_receipts)
 
 
-def rebase_calculator(source, destination, expected_anchor):
+def recover(path, expected_anchor, periods):
+    """Recover lost output only for an exact, independently anchored append.
+
+    A self-consistent database-local tail does not authenticate itself. The
+    entire prior anchor (including reconstructed state) is independently
+    replayed and the intended suffix must be the entire committed extension.
+    """
+    _hash_string(expected_anchor)
+    need(type(periods) is list and 1<=len(periods)<=MAX_APPEND_PERIODS,
+         "recover requires intended append periods")
+    with closing(_connect(Path(path))) as db:
+        db.execute("BEGIN")
+        read=_read(db)
+        opening,_,_,seq,*_=read
+        prefix=seq-len(periods)
+        need(prefix>0, "no committed append after retained prior checkpoint")
+        tail=db.execute("SELECT input_json FROM periods WHERE seq>? ORDER BY seq", (prefix,)).fetchall()
+        need(tail==[(canonical_dumps(p),) for p in periods],
+             "committed tail does not equal intended append packet")
+        out=_audit(db,read,None,True,prefix_anchor=(prefix,expected_anchor))
+        out["operation"]="recover"
+        out["external_anchor_verified"]=True
+        out["periods"]=out["periods"][prefix:]
+        out["rolls"]=[r for r in out["rolls"] if r["period"]>opening["opening_period"]+prefix]
+        return out
+
+
+def recover_init(path, request):
+    """Recover initialization output from the independently retained opening."""
+    need(type(request) is dict and type(request.get("periods")) is list and
+         1<=len(request["periods"])<=MAX_APPEND_PERIODS, "invalid intended opening request")
+    with closing(_connect(Path(path))) as db:
+        db.execute("BEGIN")
+        read=_read(db)
+        opening,_,_,seq,*_=read
+        need(canonical_dumps(opening)==canonical_dumps(v1._opening(request)) and
+             seq==len(request["periods"]) and
+             db.execute("SELECT input_json FROM periods ORDER BY seq").fetchall()==
+             [(canonical_dumps(p),) for p in request["periods"]],
+             "committed journal does not equal intended opening request")
+        out=_audit(db,read,None,True)
+        out["operation"]="recover-init"
+        return out
+
+
+def rebase_calculator(source, destination, expected_anchor, *, anchor_file=None):
     """Audit every close on the running calculator before creating a new journal.
 
     Never amend the old journal. Changed outputs or internal state require
@@ -351,9 +423,9 @@ def rebase_calculator(source, destination, expected_anchor):
                 raw=canonical_dumps(state); sh=digest(raw)
                 anchor=_anchor(oh,seq,chain,state["close_hash"],sh,calc)
                 new.execute("INSERT INTO checkpoint VALUES(1,?,?,?,?)",(seq,raw,sh,anchor))
-                new.execute("COMMIT")
-                new.execute("BEGIN")
                 _read(new,anchor)
+                _stage_anchor_file(anchor_file,state,anchor)
+                new.execute("COMMIT")
             out=_output("rebase-calculator",state,seq,anchor,calc,audited=True)
             out["prior_anchor_verified"]=True
             out["prior_anchor"]=prior_anchor
@@ -364,7 +436,7 @@ def rebase_calculator(source, destination, expected_anchor):
             raise
 
 
-def migrate_v1(source, destination, expected_close, expected_result_hash):
+def migrate_v1(source, destination, expected_close, expected_result_hash, *, anchor_file=None):
     """Independently verify old journal and copy its exact history, never overwrite it."""
     _hash_string(expected_close); _hash_string(expected_result_hash)
     with closing(v1._connect(Path(source))) as db:
@@ -374,7 +446,7 @@ def migrate_v1(source, destination, expected_close, expected_result_hash):
     opening={k:v for k,v in request.items() if k!="periods"}
     result,state=_segment(opening,request["periods"])
     need(result==original,"legacy result did not reproduce during migration")
-    out=_create(Path(destination),opening,request["periods"],result,state)
+    out=_create(Path(destination),opening,request["periods"],result,state,anchor_file=anchor_file)
     out["operation"]="migrate-v1"
     out["legacy_result_hash"]=expected_result_hash
     out["legacy_anchor_verified"]=True
@@ -386,20 +458,26 @@ def main():
     sub=p.add_subparsers(dest="command",required=True)
     init=sub.add_parser("init"); init.add_argument("store",type=Path);init.add_argument("request",type=Path)
     add=sub.add_parser("append");add.add_argument("store",type=Path);add.add_argument("anchor");add.add_argument("periods",type=Path)
+    rec=sub.add_parser("recover");rec.add_argument("store",type=Path);rec.add_argument("anchor");rec.add_argument("periods",type=Path)
+    rec_init=sub.add_parser("recover-init");rec_init.add_argument("store",type=Path);rec_init.add_argument("request",type=Path)
     check=sub.add_parser("verify");check.add_argument("store",type=Path);check.add_argument("--anchor");check.add_argument("--include-receipts",action="store_true")
     migrate=sub.add_parser("migrate-v1");migrate.add_argument("source",type=Path);migrate.add_argument("destination",type=Path)
     migrate.add_argument("expected_close");migrate.add_argument("expected_result_hash")
     rebase=sub.add_parser("rebase-calculator");rebase.add_argument("source",type=Path);rebase.add_argument("destination",type=Path);rebase.add_argument("anchor")
+    for cli in (init,add,migrate,rebase):
+        cli.add_argument("--anchor-file",type=Path,help="exclusive durable candidate anchor before commit")
     args=p.parse_args()
     try:
-        if args.command=="init": result=initialize(args.store,json.loads(args.request.read_text(encoding="utf-8")))
-        elif args.command=="append": result=append(args.store,args.anchor,json.loads(args.periods.read_text(encoding="utf-8")))
+        if args.command=="init": result=initialize(args.store,json.loads(args.request.read_text(encoding="utf-8")),anchor_file=args.anchor_file)
+        elif args.command=="append": result=append(args.store,args.anchor,json.loads(args.periods.read_text(encoding="utf-8")),anchor_file=args.anchor_file)
+        elif args.command=="recover": result=recover(args.store,args.anchor,json.loads(args.periods.read_text(encoding="utf-8")))
+        elif args.command=="recover-init": result=recover_init(args.store,json.loads(args.request.read_text(encoding="utf-8")))
         elif args.command=="verify": result=verify(args.store,args.anchor,include_receipts=args.include_receipts)
-        elif args.command=="migrate-v1": result=migrate_v1(args.source,args.destination,args.expected_close,args.expected_result_hash)
-        else: result=rebase_calculator(args.source,args.destination,args.anchor)
+        elif args.command=="migrate-v1": result=migrate_v1(args.source,args.destination,args.expected_close,args.expected_result_hash,anchor_file=args.anchor_file)
+        else: result=rebase_calculator(args.source,args.destination,args.anchor,anchor_file=args.anchor_file)
     except (ValueError,KeyError,TypeError,OSError,sqlite3.Error) as exc:
         p.exit(2,f"materials-compact-store: {exc}\n")
-    print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+    v1._emit_result(p,result)
     return 0
 
 

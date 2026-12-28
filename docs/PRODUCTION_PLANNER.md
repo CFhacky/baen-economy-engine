@@ -39,3 +39,23 @@ work using intermediate outputs requires separately reconciled stages, not
 implicit speculative inventory.
 
 Synthetic tests: `PYTHONPATH=src python -m unittest discover -s tests -p 'test_production_planner.py' -v`.
+
+
+### Solver reliability and CI oracle
+
+The pinned SciPy 1.17.0/HiGHS presolve is disabled because the adversarial
+review reproduced both incorrect optima and a native crash. Each individual
+solve has a 60-second solver time limit and zero requested relative gap;
+non-success is rejected, not returned as a feasible best effort. Zero
+constraints are omitted only if they are satisfied at zero; an impossible
+zero constraint fails closed. Resource upper bounds above the maximum
+possible activity of the bounded nonnegative variables are clipped before
+integerization (never round quantities or objective locks). Returned
+counts are independently reconciled against the original unmodified exact
+resources. Status `solver_reported_optimal` means the numerical upstream
+solver reported success; exact feasibility is checked, but formal global
+optimality is **not independently proven** for arbitrary large models. The
+bounded synthetic oracle enumerates every allocation and compares all three
+public planners on 1,024 seeded random models each in full-profile CI.
+The upstream calls remain in-process; unrelated future native faults are
+not isolated by the solver time limit.

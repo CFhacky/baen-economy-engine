@@ -251,3 +251,23 @@ reconciles the actual GM opening and prepared scenario roles, with a separate
 forecast authorization. It deliberately omits realized GM closing registers
 and the engine end day. The private hosted execution route is not changed
 to accept conditional schedules as commercial outcomes.
+
+
+### Solver reliability and CI oracle
+
+The pinned SciPy 1.17.0/HiGHS presolve is disabled because the adversarial
+review reproduced both incorrect optima and a native crash. Each individual
+solve has a 60-second solver time limit and zero requested relative gap;
+non-success is rejected, not returned as a feasible best effort. Zero
+constraints are omitted only if they are satisfied at zero; an impossible
+zero constraint fails closed. Resource upper bounds above the maximum
+possible activity of the bounded nonnegative variables are clipped before
+integerization (never round quantities or objective locks). Returned
+counts are independently reconciled against the original unmodified exact
+resources. Status `solver_reported_optimal` means the numerical upstream
+solver reported success; exact feasibility is checked, but formal global
+optimality is **not independently proven** for arbitrary large models. The
+bounded synthetic oracle enumerates every allocation and compares all three
+public planners on 1,024 seeded random models each in full-profile CI.
+The upstream calls remain in-process; unrelated future native faults are
+not isolated by the solver time limit.

@@ -217,6 +217,7 @@ authorized by these synthetic and historical-replay calculation paths.
 - [Joint procurement and production optimisation](docs/ECONOMY_OPTIMIZER.md)
 - [Materials performance and benchmark](docs/PERFORMANCE.md)
 - [Offline campaign intake and market discovery](docs/CAMPAIGN_INTAKE.md)
+- [Private recovery package acceptance](docs/RECOVERY_INTAKE.md): validate source hashes and reconcile the selected opening without importing or rolling.
 - [Parallel independent scenario comparison](docs/SCENARIO_COMPARISON.md)
 - [Externally anchored compact materials journal](docs/MATERIALS_COMPACT_JOURNAL.md)
 - [Multi-period industrial manufacturing forecast](docs/INDUSTRIAL_SCHEDULE.md)

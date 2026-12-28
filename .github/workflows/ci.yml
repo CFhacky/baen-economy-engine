@@ -53,6 +53,17 @@ jobs:
           else
             python tools/run_standalone_tests.py
           fi
+      - name: Exact randomized brute-force MILP oracle (1,024 models per public planner)
+        if: matrix.python-version == '3.12'
+        env:
+          PYTHONPATH: src:tests
+          BAEN_SOLVER_ORACLE_CASES: '1024'
+        run: |
+          python - <<'PY'
+          import scipy
+          assert scipy.__version__ == "1.17.0"
+          PY
+          python -m unittest test_solver_review_regressions -v
       - name: Verify import surface
         env:
           PYTHONPATH: src

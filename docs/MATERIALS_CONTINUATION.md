@@ -19,6 +19,41 @@ PYTHONPATH=src python -m baen_economy.materials_store append ./preview.sqlite EX
 PYTHONPATH=src python -m unittest discover -s tests -p test_materials_store.py -v
 ```
 
+### Recover a lost command result
+
+Retain both prior external hashes and the exact submitted input until the
+new checkpoint has been independently verified. Output is ASCII-escaped JSON
+(Unicode survives parsing, including on a redirected Windows console).
+A failed stdout write after SQLite commits is **not** evidence of rollback.
+Do not retry a potentially committed append with a different period packet or
+adopt a database-local head without authentication.
+
+For init and append, specify a **new**, separate private candidate file with
+`--anchor-file` to stage the close and result hashes before SQLite COMMIT.
+The file is exclusively created and flushed/fsynced; its directory is synced
+where a directory fd is available. Failure to create or sync it prevents
+commit. It deliberately contains `"candidate":true`: a crash can occur after
+staging but before database commit, so verify the journal against these
+hashes before promoting them to the external register. Never overwrite
+the old anchor.
+
+```sh
+python -m baen_economy.materials_store init preview.sqlite opening.json --anchor-file first-candidate.json
+python -m baen_economy.materials_store append preview.sqlite PRIOR_CLOSE next-periods.json --expected-result-hash PRIOR_RESULT --anchor-file next-candidate.json
+# If stdout failed and no candidate file was retained:
+python -m baen_economy.materials_store recover preview.sqlite PRIOR_CLOSE next-periods.json --expected-result-hash PRIOR_RESULT
+python -m baen_economy.materials_store recover-init preview.sqlite opening.json
+```
+
+Recovery is read-only. Append recovery replays every version, authenticates
+both hashes of the immediately preceding version, and requires the latest
+version's full new period list to equal the independently retained intended
+packet. Init recovery requires the entire retained opening request and
+exactly one committed version. Neither command accepts a wrong prior,
+changed packet, or additional committed extension. Treat an unexpected
+recovery failure as a stop for independent verification, not permission to
+replace the journal.
+
 Every verify or append performs **one** complete cumulative calculator replay
 under its SQLite transaction. Each stored request/result must equal the exact
 canonical prefix of that replay, including all historical results, resolved
