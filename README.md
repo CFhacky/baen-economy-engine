@@ -208,3 +208,13 @@ Use the [materials workflow](docs/MATERIALS_WORKFLOW.md), [acceptance contract](
 [optional real SciPy/HiGHS production planner](docs/PRODUCTION_PLANNER.md).
 No canonical month, actual ledger posting, Notion write or campaign advance is
 authorized by these synthetic and historical-replay calculation paths.
+
+### Autonomous industrial and GM previews
+
+- [Autonomous procurement](docs/PROCUREMENT.md)
+- [Autonomous biological simulation](docs/AUTONOMOUS_BIOLOGY.md)
+- [GM economy preview handoff](docs/GM_ECONOMY_PREVIEW.md)
+
+These workflows require explicit source-backed parameters; they do not
+supply missing campaign stock, order, census or cash data, and never post
+campaign actuals.

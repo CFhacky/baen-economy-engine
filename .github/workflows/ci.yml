@@ -27,6 +27,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Install pinned Mesa and SciPy products on Python 3.12
         if: matrix.python-version == '3.12'
         run: |
@@ -38,7 +41,12 @@ jobs:
       - name: Run public standalone regression suite
         env:
           PYTHONPATH: src
-        run: python tools/run_standalone_tests.py
+        run: |
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            python tools/run_standalone_tests.py --require-full
+          else
+            python tools/run_standalone_tests.py
+          fi
       - name: Verify import surface
         env:
           PYTHONPATH: src
@@ -52,9 +60,13 @@ jobs:
           import baen_economy.whole_economy_cli
           import baen_economy.empire_cli
           if sys.version_info >= (3, 12):
+              import scipy
+              import importlib.metadata
               import mesa
               assert mesa.__version__ == baen_economy.MESA_VERSION
               assert baen_economy.mesa_available()
+              assert scipy.__version__ == "1.17.0"
+              assert importlib.metadata.version("beancount") == "3.2.3"
           print("standalone import surface OK")
           PY
 
@@ -80,6 +92,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e '.[mesa]'
       - name: Execute synthetic all-products sandbox
+        shell: bash
         run: |
           mkdir -p reports
           baen-empire sandbox \
@@ -96,6 +109,33 @@ jobs:
           grep -q "freecol.*USED_IN_RUN" reports/Empire-E2E-Preview.md
           grep -q "veloren.*USED_IN_RUN" reports/Empire-E2E-Preview.md
           grep -q "openttd.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          for check in physical_conservation nonnegative_balances ledger_balanced deposit_liabilities_reconcile interest_receivables_reconcile collateral_assets_reconcile bank_balance_sheets_balance; do
+            grep -Fq -- "- $check: **PASS**" reports/Empire-E2E-Preview.md
+          done
+          grep -Fq "Notion writes: **0**. Canonical ledger postings: **0**. Campaign time advanced: **NO**." reports/Empire-E2E-Preview.md
+      - name: Execute deferred product-specific regression tests
+        env:
+          PYTHONPATH: src:tests
+          FREECOL_CHECKOUT: ${{ runner.temp }}/baen-product-stack/freecol
+          UNKNOWN_HORIZONS_CHECKOUT: ${{ runner.temp }}/baen-product-stack/unknown-horizons
+          VELOREN_CHECKOUT: ${{ runner.temp }}/baen-product-stack/veloren
+        run: |
+          python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.loadTestsFromNames([
+              "test_freecol_product.FreeColProductTests.test_actual_pinned_product_executes_production_info",
+              "test_unknown_horizons_product.UnknownHorizonsProductTests.test_actual_pinned_product_executes_production_line",
+              "test_veloren_product.VelorenProductTests.test_actual_veloren_economy_tick_executes",
+          ])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != 3:
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-all-products-report
+          path: reports/Empire-E2E-Preview.md
+          if-no-files-found: error
 
 
   empire-actual:
@@ -116,6 +156,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e '.[mesa]'
       - name: Execute source-grounded Hammer-1495 business phase with mapped products
+        shell: bash
         run: |
           mkdir -p reports
           baen-empire run \
@@ -151,3 +192,5 @@ jobs:
           grep -Fq "**veloren**: NOT_INVOKED" reports/Empire-Business-Phase.md
           grep -Fq "**brunnfeld**: NOT_INVOKED" reports/Empire-Business-Phase.md
           grep -Fq "Notion writes: **0**" reports/Empire-Business-Phase.md
+          grep -Fq "canonical ledger postings: **0**" reports/Empire-Business-Phase.md
+          grep -Fq "campaign time advanced: **NO**" reports/Empire-Business-Phase.md

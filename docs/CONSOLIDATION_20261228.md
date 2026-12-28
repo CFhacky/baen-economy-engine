@@ -61,3 +61,26 @@ private-corpus and monorepo-only exclusions remain printed by the runner.
 The subsequent append-only hardening also passed its seven focused tests.
 This is not a clean run of unavailable private tests, a live host integration
 test, or a fresh rebuild of every external product.
+
+## Continuation: autonomous operations and GM handoff
+
+The follow-on candidate implements:
+- [Autonomous procurement](PROCUREMENT.md): confirmed reorder/production
+  rules, stock allocation, bounded 3d6 supplier negotiation, lead times,
+  affordability, signed purchase confirmation and complete observed receipt
+  reconciliation, including cross-plan duplicate documentation.
+- [Autonomous biology](AUTONOMOUS_BIOLOGY.md): source-parameterized population
+  transitions, finite feed, lineage compatibility, capacities, reserve
+  floors, holds/independent releases, renewable and terminal output.
+- [Source-bound GM preview](GM_ECONOMY_PREVIEW.md): exact account/stock
+  reconciliation, opening contract import without rebilling historical
+  receipts, protected supplier commitments, autonomous plans sharing one
+  materials execution, independent Beancount checks and same-receipt GM
+  research. No live data or canonical posting.
+
+Original consolidated head `0ffa145860b55df367d68e0ce9a63388abef9336`
+passed GitHub Actions run [52336982349](https://github.com/CFhacky/baen-economy-engine/actions/runs/52336982349):
+four successful jobs, all six actual product adapters USED_IN_RUN, seven
+physical and accounting integrity checks PASS. The new workflow strengthens
+failure detection and runs three individually deferred upstream product
+tests after building their pinned checkouts. A new head requires its own CI.

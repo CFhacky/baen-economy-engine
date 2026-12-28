@@ -7,7 +7,8 @@ No actual journal posting, campaign authority, or automatic negotiation.
 """
 from dataclasses import dataclass, asdict
 from decimal import Decimal
-from .materials import ZERO, label, num, money, need, boolean, integer
+from .materials import ZERO, label, num, money, need, boolean, integer, evidence
+from .source_values import ACTUAL_AUTHORITIES, AuthorityClass, EvidenceLayer
 
 
 @dataclass
@@ -51,6 +52,47 @@ class ContractBook:
         self.contracts = {}
         self.journal = []
         self.documents = set()
+
+    def load_opening(self, rows, period, mode, owner_ids):
+        """Import a current actual contract register without rebooking history.
+
+        Historical document identities are retained for future duplicate
+        rejection. Cumulative payments already cleared into operating capital
+        are NOT new revenue; only outstanding advances are segregated cash.
+        """
+        need(type(rows) is list and len(rows)<=10000,"invalid opening contract register")
+        for row in rows:
+            src=evidence(row["source"],period,mode)
+            need(src["period"]==period and AuthorityClass(src["authority"]) in ACTUAL_AUTHORITIES
+                 and (mode=="replay" or EvidenceLayer(src["layer"])==EvidenceLayer.CURRENT_ACTUAL),
+                 "opening contracts require current actual balance evidence")
+            cid=label(row["id"]); seller=label(row["seller"]); buyer=label(row["buyer"])
+            need(cid not in self.contracts and seller in owner_ids and buyer not in owner_ids,
+                 "duplicate or nonexternal opening contract")
+            label(row["agreement"]);label(row["price_authority"])
+            c=Contract(cid,seller,buyer,label(row["family"]),label(row["unit"]),
+                       num(row["quantity"],positive=True),money(row["unit_price"],"opening unit price"),
+                       integer(row["due_period"],"opening due period"),
+                       num(row["delivered"]),num(row["rejected"]),money(row["received"]),
+                       money(row["refunded"]),money(row["cleared"]),boolean(row["closed"],"opening closed"))
+            value=money(str(c.quantity*c.unit_price),"contract value")
+            need(c.delivered<=c.quantity and c.refunded<=c.received and c.advance>=ZERO
+                 and c.receivable>=ZERO and c.received-c.refunded<=value,
+                 "opening contract balances do not reconcile")
+            if c.closed:
+                need(c.advance==ZERO and c.receivable==ZERO,"closed contract has unresolved balances")
+                if c.delivered!=c.quantity:label(row["cancellation_authority"])
+            docs=row["documents"]
+            need(type(docs) is list and len(docs)<=10000,"opening contract documents required")
+            kinds=set()
+            for doc in docs:
+                need(type(doc) is dict and set(doc)=={"kind","reference"} and doc["kind"] in
+                     {"payment","delivery","quality","refund"},"invalid opening contract document")
+                self.document(doc["kind"],doc["reference"]);kinds.add(doc["kind"])
+            need((not c.received or "payment" in kinds) and (not c.refunded or "refund" in kinds)
+                 and (not (c.delivered or c.rejected) or {"delivery","quality"}<=kinds),
+                 "opening contract missing original receipt identities")
+            self.contracts[cid]=c
 
     def document(self, kind, reference):
         key = (kind, label(reference))

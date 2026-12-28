@@ -16,6 +16,7 @@ before the run, and a newly-added test cannot silently join the exclusion set.
 from __future__ import annotations
 
 import sys
+import argparse
 from pathlib import Path
 import unittest
 
@@ -39,6 +40,15 @@ EXACT_EXCLUSIONS = {
     "test_live_census_followon.LiveFollowonCensusTests.test_publication_and_pr_cannot_share_concurrency_group",
 }
 
+# Only these actual upstream checks may defer to the dedicated all-products job.
+# In the full CI environment, SciPy, Beancount, Mesa and Node must be available;
+# a new skip is a failure even when unittest otherwise considers the run green.
+PRODUCT_JOB_SKIPS = {
+    "test_freecol_product.FreeColProductTests.test_actual_pinned_product_executes_production_info",
+    "test_unknown_horizons_product.UnknownHorizonsProductTests.test_actual_pinned_product_executes_production_line",
+    "test_veloren_product.VelorenProductTests.test_actual_veloren_economy_tick_executes",
+}
+
 
 def flatten(suite: unittest.TestSuite):
     for item in suite:
@@ -49,6 +59,12 @@ def flatten(suite: unittest.TestSuite):
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--require-full", action="store_true",
+        help="Fail on any skip except the three product probes run in dedicated CI.",
+    )
+    args = parser.parse_args()
     discovered = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_*.py")
 
     # The inherited finance tests intentionally verified the private sibling PR #48
@@ -81,6 +97,14 @@ def main() -> int:
     print(f"Running {selected.countTestCases()} standalone tests")
 
     result = unittest.TextTestRunner(verbosity=2).run(selected)
+    if args.require_full:
+        unexpected = {test.id(): reason for test, reason in result.skipped
+                      if test.id() not in PRODUCT_JOB_SKIPS}
+        if unexpected:
+            print("Unexpected full-profile skips (fail closed):", file=sys.stderr)
+            for test_id, reason in sorted(unexpected.items()):
+                print(f"  - {test_id}: {reason}", file=sys.stderr)
+            return 1
     return 0 if result.wasSuccessful() else 1
 
 

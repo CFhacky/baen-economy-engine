@@ -1,0 +1,289 @@
+"""Source-bound, non-posting handoff from economy to an isolated GM preview.
+
+The GM authenticates sources, chooses a checkpoint and supplies a private seed.
+This module independently recalculates the selected economy request. It does
+not accept a caller's alleged closing balances, result hashes, or ledger rows.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from decimal import Decimal, Context, localcontext
+import re
+
+from .materials import Cash, evidence, label, integer, need, num, run_materials
+from .operator_codec import canonical_hash, json_safe
+from .source_values import ACTUAL_AUTHORITIES, AuthorityClass, EvidenceLayer
+
+SCHEMA = "tnp.economy.gm-preview/1"
+ACCOUNT_KEYS = {"operating", "restricted", "audit_hold", "research", "commitment", "advance"}
+IDENTITY = ("owner", "site", "family", "unit", "grade", "release")
+MAX_GM = 10**15
+
+
+def _fields(value, required, optional=()):
+    need(type(value) is dict and set(required) <= set(value) <= set(required) | set(optional),
+         "invalid GM economy packet fields")
+
+
+def _count(value, scale):
+    result = num(value) * scale
+    need(result == result.to_integral_value() and result <= MAX_GM,
+         "GM quantity/currency conversion is fractional or outside limits")
+    return int(result)
+
+
+def _cash_accounts(cash, account_map, advance="0"):
+    c = Cash.parse(cash)
+    parts = {"operating": c.free, "restricted": c.restricted-c.audit_hold,
+             "audit_hold": c.audit_hold, "research": c.research-c.committed,
+             "commitment": c.committed, "advance": num(advance)}
+    return {account_map[key]: _count(str(amount), Decimal(100)) for key, amount in parts.items()}
+
+
+def _identity(row):
+    return tuple(label(row[k]) for k in IDENTITY)
+
+
+def _inventory(lots, conversions):
+    result = {item: 0 for item, _ in conversions.values()}
+    for lot in lots:
+        identity = _identity(lot)
+        need(identity in conversions, "lot lacks exact GM inventory mapping")
+        item, scale = conversions[identity]
+        q = num(lot["quantity"]); reserved = num(lot["reserved"])
+        need(reserved <= q, "lot reservation exceeds quantity")
+        # Exact conversion of total and reserved, not just their difference.
+        total = _count(str(q), scale); held = _count(str(reserved), scale)
+        free = total-held if not lot["living"] and lot["release"] in {"C0","C1"} else 0
+        result[item] += free
+        need(result[item] <= MAX_GM, "aggregate GM quantity outside limits")
+    return result
+
+
+def _source(value, allowed, opening, *, require_actual=False):
+    need(type(value) is dict and {"source_id","source_path","period","authority","layer"} <= set(value),
+         "explicit typed GM economy evidence required")
+    need(value["source_id"] in allowed, "unprepared GM economy source reference")
+    evidence(value, opening if require_actual else value["period"], "preview")
+    if require_actual:
+        need(value["period"] == opening and AuthorityClass(value["authority"]) in ACTUAL_AUTHORITIES
+             and EvidenceLayer(value["layer"]) == EvidenceLayer.CURRENT_ACTUAL,
+             "GM economy opening requires current actual source evidence")
+
+
+def _source_tree(node, allowed, opening, *, require_actual=False):
+    """Bind every typed evidence node to a prepared source role.
+
+    Source read receipts authenticate what was read, not the accuracy of all
+    transcribed data. Every required direct reference is separately checked.
+    """
+    if isinstance(node, dict):
+        if "source_id" in node:
+            _source(node, allowed, opening, require_actual=require_actual)
+        else:
+            for value in node.values():
+                _source_tree(value, allowed, opening, require_actual=require_actual)
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            _source_tree(value, allowed, opening, require_actual=require_actual)
+
+
+def _evaluate(packet, allowed_sources, seed, gm_opening):
+    _fields(packet, {"schema","materials","account_map","inventory_map","period_ends",
+                     "source_receipts","approval","audit"},
+            {"biology","procurement","production"})
+    need(packet["schema"] == SCHEMA, "unknown GM economy packet schema")
+    need(type(allowed_sources) is dict and allowed_sources and packet["source_receipts"] == allowed_sources
+         and all(isinstance(v,str) and re.fullmatch("[a-f0-9]{64}",v) for v in allowed_sources.values()),
+         "GM economy prepared-source receipts mismatch")
+    need(label(packet["approval"]) in gm_opening["authorizations"],
+         "separate economy preview authorization required")
+    r = deepcopy(packet["materials"])
+    need(r.get("mode") == "preview" and r.get("seed") is None,
+         "GM supplies the private preview seed, not the request")
+    need(isinstance(seed,str) and len(seed)==64 and re.fullmatch("[a-f0-9]{64}",seed),
+         "private GM seed required")
+    r["seed"] = seed
+    opening = integer(r["opening_period"],"opening period")
+    need("registry" in r, "GM integration requires qualified material registry")
+    _source_tree(packet, allowed_sources, opening)
+    for key in ("opening_source","policy_source"):
+        _source(r[key], allowed_sources, opening, require_actual=True)
+    for key in ("opening_lots","cohorts","registry"):
+        _source_tree(r[key], allowed_sources, opening, require_actual=True)
+    m = packet["account_map"]
+    _fields(m, ACCOUNT_KEYS)
+    need(len(set(map(label, m.values()))) == len(ACCOUNT_KEYS), "GM accounts must be segregated")
+    need(set(gm_opening["accounts"]) == set(m.values()), "unmapped GM cash account")
+    need(set(gm_opening["restricted_accounts"]) ==
+         {m[k] for k in ("restricted","audit_hold","commitment","advance")},
+         "GM restricted accounts do not match economy policy")
+    from .industrial_contracts import ContractBook
+    book=ContractBook()
+    book.load_opening(r.get("opening_contracts",[]),opening,"preview",set(r["eligible_owners"]))
+    opening_advance=sum((c.advance for c in book.contracts.values()),Decimal(0))
+    oa = _cash_accounts(r["cash"],m,str(opening_advance))
+    need(oa == gm_opening["accounts"], "GM opening cash does not reconcile")
+    # The GM's coarse cohorts and contracts must not independently simulate
+    # these same holdings. Detailed ledgers stay authoritative in the preview.
+    need(not gm_opening["cohorts"] and not gm_opening["contracts"],
+         "GM cohort/contract overlap; use economy registers, not two authorities")
+    conv = {}
+    items = set()
+    need(type(packet["inventory_map"]) is list, "explicit GM inventory map required")
+    for row in packet["inventory_map"]:
+        _fields(row, set(IDENTITY)|{"item","units_per_quantity","source"})
+        k = _identity(row); item=label(row["item"])
+        need(k not in conv and item not in items, "duplicate or conflated GM inventory identity")
+        scale=num(row["units_per_quantity"],positive=True)
+        _source(row["source"],allowed_sources,opening,require_actual=True)
+        conv[k]=(item,scale); items.add(item)
+    oi=_inventory(r["opening_lots"],conv)
+    need(oi == gm_opening["inventory"], "GM opening usable stock does not reconcile")
+    ends=packet["period_ends"]
+    need(type(ends) is list and len(ends)==len(r["periods"]) and bool(ends),
+         "explicit campaign day mapping required for every period")
+    last=gm_opening["clock"]
+    for p,end in zip(r["periods"],ends):
+        _fields(end, {"period","day","source"})
+        need(end["period"]==p["period"] and integer(end["day"],"GM day",0,MAX_GM)>last,
+             "nonconsecutive or reversed GM period boundary")
+        _source(end["source"],allowed_sources,opening,require_actual=True)
+        last=end["day"]
+        # Research belongs to the GM after the economy closes. It cannot also
+        # be deducted from the same reserve by the materials cash waterfall.
+        need(num(p["close"]["research_spend"])==0 and num(p["close"]["new_commitment"])==0,
+             "economy and GM research accounting overlap")
+    # Agent-produced subplans are recomputed below, never trusted as alleged
+    # receipts. Procurement is advisory: supplier commitments are not stock.
+    biology = procurement = production = None
+    feed_keys=set()
+    if "biology" in packet:
+        from .biology_simulation import run_biology_simulation
+        b=deepcopy(packet["biology"])
+        need(b.get("seed") is None, "GM supplies biological dice")
+        need(b.get("opening_basis")=="actual","GM biology requires a current actual opening")
+        b["seed"]=seed
+        for key in ("scope","opening_period","opening_lots","registry"):
+            need(b[key]==r[key], f"biology/materials {key} mismatch")
+        _source(b["source"],allowed_sources,opening,require_actual=True)
+        for key in ("groups","pregnancies","stock_policies"):
+            for row in b[key]:
+                _source(row["source"],allowed_sources,opening,require_actual=True)
+        need(not r.get("recurring") and not r["cohorts"],
+             "explicit cohort engine cannot run in parallel with autonomous biology")
+        biology=run_biology_simulation(b)
+        rules={row["species"]:row for row in b["species_rules"]}
+        feed_keys={(row["owner"],row["site"],rules[row["species"]]["diet"]["family"],
+                    rules[row["species"]]["diet"]["unit"]) for row in b["stock_policies"]}
+        need(len(biology["periods"])==len(r["periods"]), "biology/materials horizon mismatch")
+        for bp,mp in zip(biology["periods"],r["periods"]):
+            need(bp["period"]==mp["period"],"biology/materials period mismatch")
+            # Biological feeding/production takes place before other period
+            # actions; the combined material replay checks every finite debit.
+            mp["events"]=[*bp["materials_events"],*mp["events"]]
+    if "procurement" in packet:
+        from .procurement import plan_procurement, plan_procurement_from_rules
+        p=packet["procurement"]
+        _fields(p, {"supplier_offers","controls"},{"existing_orders","demands","demand_rules"})
+        need(("demands" in p) != ("demand_rules" in p), "choose explicit demand or qualified demand rules")
+        need(len(r["periods"])==1,"procurement requires a single explicit planning period")
+        empty=deepcopy(r); empty["periods"][0]["events"]=[]
+        need(not empty.get("recurring"),"procurement cannot reserve undisclosed recurring inputs")
+        if "demands" in p:
+            procurement=plan_procurement(empty,p["demands"],p["supplier_offers"],
+                                         controls=p["controls"],existing_orders=p.get("existing_orders",[]))
+        else:
+            procurement=plan_procurement_from_rules(empty,p["demand_rules"],p["supplier_offers"],
+                                         controls=p["controls"],existing_orders=p.get("existing_orders",[]))
+        # Reserve only the explicitly allocated opening stock in this preview.
+        # A combined biology/process event that attempts the same stock fails
+        # in the shared material ledger. No proposal is a real supplier order.
+        mp=r["periods"][0]
+        reservations=[]
+        for n,allocation in enumerate(procurement["stock_allocations"]):
+            reservations.append({"id":f"gm-procurement-reserve:{n}","op":"reserve",
+                                 "lot_id":allocation["lot_id"],"quantity":allocation["quantity"],
+                                 "unit":allocation["unit"],"source":mp["source"]})
+        mp["events"]=[*reservations,*mp["events"]]
+        funding=procurement["funding"]
+        # A payment promise is not an expense and is not restricted cash, but
+        # its operating headroom must survive the research sweep.
+        protected=sum((num(funding[k]) for k in ("operating_floor","existing_commitments","proposed_commitments")),Decimal(0))
+        mp["close"]["protected_operating"]=str(max(protected,num(mp["close"].get("protected_operating","0"))))
+    if "production" in packet:
+        from .production_planner import plan_production
+        p=packet["production"]
+        _fields(p,{"candidates","demand"})
+        need(len(r["periods"])==1 and not r.get("recurring"),
+             "integrated production optimizer requires one explicit period")
+        mp=r["periods"][0]
+        need(not any(e["op"]=="process" for e in mp["events"]),
+             "use one manufacturing planner, not duplicate process authorities")
+        # First reconcile all already scheduled actions. Conservatively permit
+        # the optimizer only remaining opening stock and unpromised opening
+        # cash, not new, speculative same-month receipts or sales.
+        baseline=run_materials(r)["periods"][0]
+        constrained=deepcopy(r); cperiod=constrained["periods"][0]
+        cperiod["events"]=[]
+        remaining={lot["id"]:lot for lot in baseline["state"]["lots"]}
+        for lot in constrained["opening_lots"]:
+            old=num(lot["quantity"]); available=old-num(lot["reserved"])
+            current=remaining[lot["id"]]
+            free=min(available,num(current["quantity"])-num(current["reserved"]))
+            lot["reserved"]=str(old-free)
+        ctrl=cperiod["close"]
+        protected=num(ctrl.pop("protected_operating","0"))
+        cap=min(num(r["cash"]["free"]),num(ctrl["hold"])+num(baseline["financial"]["paid"])+protected)
+        ctrl["hold"]=str(cap);ctrl["named_profit"]="0"
+        proposed=plan_production(constrained,p["candidates"],p["demand"])
+        # Don't expose the private seed contained in the optimizer request.
+        production={k:proposed[k] for k in ("planned_batches","solver","objective","resource_audit","events")}
+        production["plan_hash"]=proposed["result_hash"]
+        production["constrained_materials_result_hash"]=proposed["materials_result"]["result_hash"]
+        mp["events"] += proposed["events"]
+    result=run_materials(r)
+    if biology is not None:
+        # Autonomous population trajectories are computed from their own finite
+        # feed stream. Other receipts/consumption/reservations must not silently
+        # alter it between periods; route feed arrivals through biology instead.
+        def feed_state(lots):
+            return {lot["id"]:{k:lot[k] for k in (*IDENTITY,"quantity","reserved","living")}
+                    for lot in lots if tuple(lot[k] for k in ("owner","site","family","unit")) in feed_keys}
+        for bp,mp in zip(biology["periods"],result["periods"]):
+            need(feed_state(bp["lots"])==feed_state(mp["state"]["lots"]),
+                 "other material operations alter the authoritative biological feed stream")
+    # Material execution is the only cash/physical authority. A procurement
+    # proposal is disclosed but not booked or treated as an accepted delivery.
+    audits=[]
+    _fields(packet["audit"],{"date","currency"})
+    from .contract_journal_validator import validate_contract_journal
+    for p in result["periods"]:
+        if p["state"].get("contract_journal"):
+            audits.append(validate_contract_journal(p,audit_date=packet["audit"]["date"],
+                                                    currency=packet["audit"]["currency"]))
+    close=result["periods"][-1]["state"]
+    ca=_cash_accounts(close["cash"],m,close.get("customer_advance_escrow","0"))
+    ci=_inventory(close["lots"],conv)
+    if procurement is not None:
+        funding=procurement["funding"]
+        need(num(close["cash"]["free"]) >= num(funding["operating_floor"])
+             + num(funding["existing_commitments"]) + num(funding["proposed_commitments"]),
+             "concurrent operations would spend procurement commitment headroom")
+    report={"schema":"tnp.economy.gm-preview-result/1","packet_hash":canonical_hash(packet),
+            "opening_accounts":oa,"projected_accounts":ca,"opening_inventory":oi,
+            "projected_inventory":ci,"account_map":m,
+            "economy_end_day":last,"materials":result,"biology":biology,"procurement":procurement,
+            "production":production,"contract_audits":audits,
+            "biology_adjudication_required":bool(biology and any(p.get("requires_adjudication") for p in biology["periods"])),
+            "cash_delta_minor":sum(ca.values())-sum(oa.values()),
+            "canonical":False,"campaign_time_advanced":False,"postable":False,"writes":0}
+    report=json_safe(report)
+    report["result_hash"]=canonical_hash(report)
+    return report
+
+
+def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening):
+    """Return a projection for an authorized GM research phase, never canon."""
+    with localcontext(Context(prec=64)):
+        return _evaluate(packet,allowed_sources,seed,gm_opening)

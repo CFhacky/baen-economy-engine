@@ -164,7 +164,8 @@ def floor_cent(v):
 
 def close_cash(opening: Cash, policy: Policy, *, gross: Decimal, paid: Decimal,
                hold: Decimal, research_spend: Decimal, new_commitment: Decimal,
-               named_profit: Decimal, controller_pass: bool) -> tuple[Cash, dict]:
+               named_profit: Decimal, controller_pass: bool,
+               protected_operating: Decimal | None = None) -> tuple[Cash, dict]:
     """Carry one period; eligible external actuals only, no automatic ledger writes.
 
     All supplied costs and gross must already be reconciled to accepted receipts.
@@ -176,6 +177,10 @@ def close_cash(opening: Cash, policy: Policy, *, gross: Decimal, paid: Decimal,
             need(type(v) is Decimal, f"{k} must be Decimal")
             money(str(v),k)
         boolean(controller_pass,"controller")
+        if protected_operating is not None:
+            need(type(protected_operating) is Decimal,"protected operating must be Decimal")
+            money(str(protected_operating),"protected operating")
+        protection = protected_operating if protected_operating is not None else ZERO
         need(named_profit <= max(ZERO,gross-paid-hold), "named profit exceeds eligible surplus")
         commit = opening.committed + new_commitment
         need(commit <= opening.research and research_spend <= commit,
@@ -184,6 +189,7 @@ def close_cash(opening: Cash, policy: Policy, *, gross: Decimal, paid: Decimal,
         profit = gross-paid
         posthold = opening.free+profit-hold
         need(posthold >= ZERO, "insufficient operating cash")
+        need(posthold >= protection, "insufficient protected operating cash")
         eligible = max(ZERO,profit-hold)
         base = min(policy.sweep_cap,floor_cent(eligible*policy.sweep_rate))
         candidate = ZERO
@@ -195,6 +201,7 @@ def close_cash(opening: Cash, policy: Policy, *, gross: Decimal, paid: Decimal,
         elif research_after < policy.long_target:
             candidate = min(base,max(ZERO,posthold-policy.operating_target),
                             policy.long_target-research_after)
+        candidate = min(candidate, posthold-protection)
         sweep = candidate if controller_pass else ZERO
         frozen = candidate if not controller_pass else ZERO
         named = min(sweep,floor_cent(named_profit*policy.named_rate))
@@ -203,10 +210,12 @@ def close_cash(opening: Cash, policy: Policy, *, gross: Decimal, paid: Decimal,
         need(ending.free+ending.restricted+ending.research ==
              opening.free+opening.restricted+opening.research+profit-research_spend,
              "cash conservation failed")
-        return ending, dict(gross=gross,paid=paid,profit=profit,hold=hold,eligible=eligible,
-                            sweep_candidate=candidate,sweep=sweep,audit_frozen=frozen,
-                            named_within_sweep=named,research_spend=research_spend,
-                            research_uncommitted=ending.research-ending.committed)
+        result = dict(gross=gross,paid=paid,profit=profit,hold=hold,eligible=eligible,
+                      sweep_candidate=candidate,sweep=sweep,audit_frozen=frozen,
+                      named_within_sweep=named,research_spend=research_spend,
+                      research_uncommitted=ending.research-ending.committed)
+        if protected_operating is not None: result["protected_operating"]=protection
+        return ending, result
 
 
 def run_materials(request: dict) -> dict:
@@ -234,9 +243,12 @@ def _run(r):
     need(isinstance(r["eligible_owners"],list),"consolidation perimeter must be a list")
     eligible_owners=set(map(label,r["eligible_owners"]))
     need(eligible_owners and len(eligible_owners)==len(r["eligible_owners"]), "invalid consolidation perimeter")
-    lots={}; seen=set(); recovery_seen=set(); history=[]; rolls=[]
+    lots={}; seen=set(); recovery_seen=set(); purchase_documents=set(); history=[]; rolls=[]
     from .industrial_contracts import ContractBook
     contract_book=ContractBook()
+    if "opening_contracts" in r:
+        contract_book.load_opening(r["opening_contracts"],opening_period,mode,eligible_owners)
+        seen.update("contract:"+cid for cid in contract_book.contracts)
     registry=None
     if "registry" in r:
         from .industrial_registry import MaterialRegistry
@@ -265,12 +277,18 @@ def _run(r):
     periods=r["periods"]; need(isinstance(periods,list) and 1<=len(periods)<=120,"invalid periods")
     recurring=r.get("recurring",[])
     need(mode=="preview" or not recurring,"replay cannot generate recurring harvests")
-    parent_hash=canonical_hash({"scope":scope,"opening_period":opening_period,"lots":lots,
-                                "cash":cash,"cohorts":cohorts,"source":r["opening_source"]})
+    opening_body={"scope":scope,"opening_period":opening_period,"lots":lots,
+                  "cash":cash,"cohorts":cohorts,"source":r["opening_source"]}
+    if "opening_contracts" in r:
+        opening_body["contracts"]=r["opening_contracts"]
+    parent_hash=canonical_hash(opening_body)
     for i,p in enumerate(periods,1):
         period=integer(p["period"],"period"); need(period==opening_period+i,"nonconsecutive period")
         evidence(p["source"],period,mode)
         gross=paid=ZERO
+        ctrl=p["close"]
+        protected_operating = (money(ctrl["protected_operating"],"protected operating")
+                               if "protected_operating" in ctrl else None)
         labor={}; recipe_usage={}; updated_cohorts=set()
         entries=[]
         journal_start=len(contract_book.journal)
@@ -283,6 +301,9 @@ def _run(r):
             value=money(e.get("cost","0"),"paid cost")
             need(value==ZERO or e.get("payer") in eligible_owners,"paid cost outside consolidation perimeter")
             need(paid+value<=cash.free+gross,"unfunded paid cost")
+            if value and protected_operating is not None:
+                need(paid+value+money(ctrl["hold"])+protected_operating<=cash.free+gross,
+                     "paid cost invades protected operating cash")
             paid+=value
             return value
         generated=[]
@@ -342,6 +363,35 @@ def _run(r):
                     else: raw["reserved"]="0"
                 lot=Lot.parse(raw,period,mode)
                 need(lot.quantity>ZERO or op=="harvest_rule","empty receipt")
+                if op=="receipt" and "purchase_id" in e:
+                    # Optional purchase-specific receipt envelope. Legacy
+                    # imports and historical results without it remain unchanged.
+                    label(e["purchase_id"]); label(e["agreement"])
+                    supplier=label(e["supplier"])
+                    need(supplier not in eligible_owners and lot.owner in eligible_owners
+                         and not lot.living and lot.release in {"C0","C1","C2"}
+                         and lot.grade!="G0" and e["payer"]==lot.owner and lot.flow=="IN",
+                         "purchase receipt not external qualified stock")
+                    if lot.release=="C2": label(e["authorization"])
+                    unit_price=money(e["unit_price"],"signed unit price")
+                    paid_amount=money(e["cost"],"purchase payment")
+                    need(lot.quantity*unit_price==paid_amount,"purchase paid amount mismatch")
+                    src=e["source"]
+                    need(AuthorityClass(src["authority"]) in {AuthorityClass.RATIFIED_CAMPAIGN_STATE,
+                          AuthorityClass.OBSERVED_OPERATING_STATE} and src["period"]==period and
+                         EvidenceLayer(src["layer"]) in ({EvidenceLayer.CURRENT_ACTUAL}
+                            if mode=="preview" else {EvidenceLayer.CURRENT_ACTUAL,EvidenceLayer.HISTORICAL_OBSERVATION}),
+                         "purchase receipt must be actual period evidence")
+                    for kind in ("delivery_receipt","quality_receipt","payment_receipt"):
+                        if kind=="payment_receipt" and paid_amount==ZERO and e.get(kind) is None:
+                            continue
+                        ref=label(e[kind])
+                        doc=(kind,ref)
+                        need(doc not in purchase_documents,"duplicate purchase source document")
+                        purchase_documents.add(doc)
+                    receipt.update(purchase_id=e["purchase_id"],supplier=supplier,
+                                   agreement=e["agreement"],delivery_receipt=e["delivery_receipt"],
+                                   quality_receipt=e["quality_receipt"],payment_receipt=e.get("payment_receipt"))
                 if op=="recover":
                     need(not lot.living and not lot.renewable,"finite recovery must be nonliving and finite")
                     rec=(label(e["recovery_record"]),lot.family)
@@ -522,7 +572,8 @@ def _run(r):
         ctrl=p["close"]
         cash,fin=close_cash(cash,policy,gross=gross,paid=paid,hold=money(ctrl["hold"]),
               research_spend=money(ctrl["research_spend"]),new_commitment=money(ctrl["new_commitment"]),
-              named_profit=money(ctrl["named_profit"]),controller_pass=boolean(ctrl["controller_pass"],"controller"))
+              named_profit=money(ctrl["named_profit"]),controller_pass=boolean(ctrl["controller_pass"],"controller"),
+              protected_operating=protected_operating)
         state={"lots":list(lots.values()),"cohorts":cohorts.copy(),"cash":cash}
         if contract_book.contracts:
             state["contracts"]=contract_book.snapshot(period)
