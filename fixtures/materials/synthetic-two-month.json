@@ -1,0 +1,186 @@
+{
+  "schema": "tnp.economy.materials-request/1",
+  "mode": "preview",
+  "scope": "synthetic",
+  "opening_period": 0,
+  "seed": "test-seed",
+  "eligible_owners": [
+    "farm",
+    "workshop"
+  ],
+  "opening_source": {
+    "source_id": "synthetic-fixture",
+    "source_path": "period/0",
+    "period": 0,
+    "authority": "projection",
+    "layer": "forward_scenario"
+  },
+  "policy_source": {
+    "source_id": "synthetic-fixture",
+    "source_path": "period/0",
+    "period": 0,
+    "authority": "projection",
+    "layer": "forward_scenario"
+  },
+  "cash": {
+    "free": "100",
+    "restricted": "20",
+    "research": "20",
+    "committed": "10"
+  },
+  "policy": {
+    "sweep_rate": ".5",
+    "sweep_cap": "20",
+    "named_rate": ".1",
+    "research_target": "30",
+    "operating_target": "110",
+    "long_target": "50"
+  },
+  "opening_lots": [
+    {
+      "id": "a",
+      "family": "fibrous material",
+      "site": "workshop",
+      "owner": "farm",
+      "flow": "RN",
+      "unit": "g",
+      "grade": "G2",
+      "release": "C1",
+      "renewable": true,
+      "living": false,
+      "quantity": "10",
+      "reserved": "2",
+      "source": {
+        "source_id": "synthetic-fixture",
+        "source_path": "period/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      }
+    }
+  ],
+  "cohorts": [
+    {
+      "id": "c",
+      "adults": 10,
+      "reserve": 2,
+      "eggs": 5,
+      "juveniles": 3,
+      "site": "workshop",
+      "owner": "farm",
+      "held": false,
+      "source": {
+        "source_id": "synthetic-fixture",
+        "source_path": "period/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      }
+    }
+  ],
+  "periods": [
+    {
+      "period": 1,
+      "source": {
+        "source_id": "synthetic-fixture",
+        "source_path": "period/1",
+        "period": 1,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "events": [
+        {
+          "op": "sale",
+          "id": "e",
+          "source": {
+            "source_id": "synthetic-fixture",
+            "source_path": "period/1",
+            "period": 1,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          },
+          "lot_id": "a",
+          "quantity": "4",
+          "unit": "g",
+          "buyer": "external",
+          "contract_id": "s1",
+          "external": true,
+          "accepted": true,
+          "unit_price": "5",
+          "collected": "20"
+        }
+      ],
+      "close": {
+        "hold": "0",
+        "research_spend": "0",
+        "new_commitment": "0",
+        "named_profit": "0",
+        "controller_pass": true
+      }
+    },
+    {
+      "period": 2,
+      "source": {
+        "source_id": "synthetic-fixture",
+        "source_path": "period/2",
+        "period": 2,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "events": [],
+      "close": {
+        "hold": "0",
+        "research_spend": "0",
+        "new_commitment": "0",
+        "named_profit": "0",
+        "controller_pass": true
+      }
+    }
+  ],
+  "recurring": [
+    {
+      "id": "rec",
+      "start_period": 1,
+      "end_period": 2,
+      "event": {
+        "op": "harvest_rule",
+        "id": "e",
+        "source": {
+          "source_id": "synthetic-fixture",
+          "source_path": "period/1",
+          "period": 1,
+          "authority": "projection",
+          "layer": "forward_scenario"
+        },
+        "cohort": "c",
+        "target": 12,
+        "collections": 2,
+        "per_adult": ".1",
+        "factor_base": "1",
+        "factor_step": ".1",
+        "failure_factor": ".5",
+        "lot": {
+          "id": "h",
+          "family": "fibrous material",
+          "site": "workshop",
+          "owner": "farm",
+          "flow": "RN",
+          "unit": "g",
+          "grade": "G2",
+          "release": "C1",
+          "renewable": true,
+          "living": false,
+          "quantity": "0",
+          "reserved": "0",
+          "source": {
+            "source_id": "synthetic-fixture",
+            "source_path": "period/1",
+            "period": 1,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          }
+        }
+      }
+    }
+  ]
+}
