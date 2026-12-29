@@ -1,0 +1,274 @@
+name: baen-economy-engine CI
+
+on:
+  push:
+    branches:
+      - main
+      - codex/reconcile-standalone-authority-20260917
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baen-economy-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: ${{ matrix.python-version == '3.12' && 'pip' || '' }}
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install actual pinned property-test product
+        run: python -m pip install hypothesis==6.179.0
+      - name: Install pinned Mesa and SciPy products on Python 3.12
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[mesa,optimizer]'
+          python -m pip install beancount==3.2.3
+      - name: Compile Python source, tests, and tools
+        run: python -m compileall -q src tests tools
+      - name: Run public standalone regression suite
+        env:
+          PYTHONPATH: src
+        run: |
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            python tools/run_standalone_tests.py --require-full
+          else
+            python tools/run_standalone_tests.py
+          fi
+      - name: Exact randomized brute-force MILP oracle (1,024 models per public planner)
+        if: matrix.python-version == '3.12'
+        env:
+          PYTHONPATH: src:tests
+          BAEN_SOLVER_ORACLE_CASES: '1024'
+        run: |
+          python - <<'PY'
+          import scipy
+          assert scipy.__version__ == "1.17.0"
+          PY
+          python -m unittest test_solver_review_regressions -v
+      - name: Verify import surface
+        env:
+          PYTHONPATH: src
+        run: |
+          python - <<'PY'
+          import sys
+          import baen_economy
+          import baen_economy.http_api
+          import baen_economy.operator_cli
+          import baen_economy.food_cli
+          import baen_economy.whole_economy_cli
+          import baen_economy.empire_cli
+          import hypothesis
+          assert hypothesis.__version__ == "6.179.0"
+          if sys.version_info >= (3, 12):
+              import scipy
+              import importlib.metadata
+              import mesa
+              assert mesa.__version__ == baen_economy.MESA_VERSION
+              assert baen_economy.mesa_available()
+              assert scipy.__version__ == "1.17.0"
+              assert importlib.metadata.version("beancount") == "3.2.3"
+          print("standalone import surface OK")
+          PY
+      - name: Record synthetic materials journal benchmark
+        if: matrix.python-version == '3.12'
+        env:
+          PYTHONPATH: src
+        shell: bash
+        run: |
+          mkdir -p reports
+          python tools/benchmark_materials_store.py --periods 12 --receipts 4 --repeats 3 | tee reports/materials-performance.json
+          python tools/benchmark_compact_materials_store.py --periods 24 --receipts 4 --repeats 3 | tee reports/materials-compact-performance.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.python-version == '3.12'
+        with:
+          name: synthetic-materials-performance
+          path: |
+            reports/materials-performance.json
+            reports/materials-compact-performance.json
+          if-no-files-found: error
+
+  sandbox-products-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install product build/runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ant build-essential cmake mold ccache openttd-opengfx openttd-opensfx openttd-openmsx
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[mesa]'
+      # Cache dependency downloads and compiler objects, never completed
+      # checkout trees, prepared binaries, reports or product test results.
+      # The actual pinned sources and adapter patches are rebuilt and exercised
+      # on every run. No restore fallback across compiler or patch identities.
+      - name: Record build cache identity
+        id: build-cache
+        shell: bash
+        run: |
+          rust_identity=$( { rustc -Vv; cat /etc/os-release; } | sha256sum | cut -d ' ' -f1 )
+          cpp_identity=$( { c++ --version; cmake --version; ccache --version; cat /etc/os-release; } | sha256sum | cut -d ' ' -f1 )
+          echo "rust_identity=$rust_identity" >> "$GITHUB_OUTPUT"
+          echo "cpp_identity=$cpp_identity" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: baen-cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.build-cache.outputs.rust_identity }}-${{ hashFiles('tools/prepare_veloren_product.py') }}
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/baen-ccache
+          key: baen-openttd-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.build-cache.outputs.cpp_identity }}-${{ hashFiles('tools/prepare_openttd_product.py') }}
+      - name: Execute synthetic all-products sandbox
+        shell: bash
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/baen-ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 1G
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          mkdir -p reports
+          baen-empire sandbox \
+            --seed "hammer-1495-e2e" \
+            --product-root "$RUNNER_TEMP/baen-product-stack" \
+            --openttd-baseset /usr/share/games/openttd/baseset \
+            --build-jobs 2 \
+            --format report | tee reports/Empire-E2E-Preview.md
+          test -s reports/Empire-E2E-Preview.md
+          grep -Fq "Whole-Economy Month" reports/Empire-E2E-Preview.md
+          grep -q "mesa.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          grep -q "brunnfeld.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          grep -q "unknown_horizons.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          grep -q "freecol.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          grep -q "veloren.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          grep -q "openttd.*USED_IN_RUN" reports/Empire-E2E-Preview.md
+          for check in physical_conservation nonnegative_balances ledger_balanced deposit_liabilities_reconcile interest_receivables_reconcile collateral_assets_reconcile bank_balance_sheets_balance; do
+            grep -Fq -- "- $check: **PASS**" reports/Empire-E2E-Preview.md
+          done
+          grep -Fq "Notion writes: **0**. Canonical ledger postings: **0**. Campaign time advanced: **NO**." reports/Empire-E2E-Preview.md
+      - name: Report compiler cache statistics
+        if: always()
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/baen-ccache
+        run: ccache --show-stats
+      - name: Execute deferred product-specific regression tests
+        env:
+          PYTHONPATH: src:tests
+          FREECOL_CHECKOUT: ${{ runner.temp }}/baen-product-stack/freecol
+          UNKNOWN_HORIZONS_CHECKOUT: ${{ runner.temp }}/baen-product-stack/unknown-horizons
+          VELOREN_CHECKOUT: ${{ runner.temp }}/baen-product-stack/veloren
+        run: |
+          python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.loadTestsFromNames([
+              "test_freecol_product.FreeColProductTests.test_actual_pinned_product_executes_production_info",
+              "test_unknown_horizons_product.UnknownHorizonsProductTests.test_actual_pinned_product_executes_production_line",
+              "test_veloren_product.VelorenProductTests.test_actual_veloren_economy_tick_executes",
+          ])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != 3:
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-all-products-report
+          path: reports/Empire-E2E-Preview.md
+          if-no-files-found: error
+
+
+  empire-actual:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+      - name: Install source-product build/runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ant
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[mesa]'
+      - name: Execute source-grounded Hammer-1495 business phase with mapped products
+        shell: bash
+        run: |
+          mkdir -p reports
+          baen-empire run \
+            --seed "hammer-1495-source-ci" \
+            --product-root "$RUNNER_TEMP/baen-source-products" \
+            --format report | tee reports/Empire-Business-Phase.md
+          test -s reports/Empire-Business-Phase.md
+          grep -Fq "Baen Empire Monthly Business Phase" reports/Empire-Business-Phase.md
+          grep -Fq "Admitted Registry entities: **37**" reports/Empire-Business-Phase.md
+          grep -Fq "299266 gp/month" reports/Empire-Business-Phase.md
+          grep -Fq "Sector revenue rolls" reports/Empire-Business-Phase.md
+          grep -Fq "Expense control" reports/Empire-Business-Phase.md
+          grep -Fq "Entity complications" reports/Empire-Business-Phase.md
+          grep -Fq "Vara briefing" reports/Empire-Business-Phase.md
+          grep -Fq "Source-backed production lines" reports/Empire-Business-Phase.md
+          grep -Fq "Warborn Production - Neverwinter" reports/Empire-Business-Phase.md
+          grep -Fq "Treasury Stone Quarries" reports/Empire-Business-Phase.md
+          grep -Fq "Western Limestone Quarries" reports/Empire-Business-Phase.md
+          grep -Fq "Source-backed census" reports/Empire-Business-Phase.md
+          grep -Fq "Food financials (no physical volumes)" reports/Empire-Business-Phase.md
+          grep -Fq "Arterial route register" reports/Empire-Business-Phase.md
+          grep -Fq "Entity labor snapshot" reports/Empire-Business-Phase.md
+          grep -Fq "**mesa**: USED_IN_RUN" reports/Empire-Business-Phase.md
+          grep -Fq "**freecol**: USED_IN_RUN" reports/Empire-Business-Phase.md
+          grep -Fq "**unknown_horizons**: USED_IN_RUN" reports/Empire-Business-Phase.md
+          grep -Fq "**openttd**: MAPPED_BLOCKED" reports/Empire-Business-Phase.md
+          grep -Fq "Semantic coverage overlay" reports/Empire-Business-Phase.md
+          grep -Fq "SOURCE_MAPPED" reports/Empire-Business-Phase.md
+          grep -Fq "SIMULATED: **0**" reports/Empire-Business-Phase.md
+          grep -Fq "Source → product semantic domains" reports/Empire-Business-Phase.md
+          grep -Fq "ncf.active_loans_gp" reports/Empire-Business-Phase.md
+          grep -Fq "warborn.contract.priority_legionnaire_units" reports/Empire-Business-Phase.md
+          grep -Fq "**veloren**: NOT_INVOKED" reports/Empire-Business-Phase.md
+          grep -Fq "**brunnfeld**: NOT_INVOKED" reports/Empire-Business-Phase.md
+          grep -Fq "Notion writes: **0**" reports/Empire-Business-Phase.md
+          grep -Fq "canonical ledger postings: **0**" reports/Empire-Business-Phase.md
+          grep -Fq "campaign time advanced: **NO**" reports/Empire-Business-Phase.md

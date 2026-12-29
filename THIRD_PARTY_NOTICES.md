@@ -30,3 +30,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+## SciPy / HiGHS (optional production optimizer)
+
+Source: <https://github.com/scipy/scipy>, version `1.17.0` (BSD-3-Clause).
+The optional runtime invokes upstream `scipy.optimize.milp`, which uses HiGHS
+(<https://github.com/ERGO-Code/HiGHS>, MIT). No upstream solver source is copied
+or reimplemented. The optional installed wheels carry their own licenses.
+Optimizer input and output are independently audited by Baen's exact material
+engine. Solver optimality is numerical, not a formal global proof.
+
+## Beancount (optional external journal checker)
+
+Source: <https://github.com/beancount/beancount>, version 3.2.3, GPL-2.0-only.
+An independently installed checker is invoked as a separate process; no
+Beancount code is copied into this repository or linked into the Baen runtime.
+An ephemeral exact-cent synthetic ledger is passed to its CLI, and never posted.

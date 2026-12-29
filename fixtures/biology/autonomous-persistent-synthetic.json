@@ -1,0 +1,621 @@
+{
+  "schema": "tnp.economy.biology-simulation-request/1",
+  "mode": "preview",
+  "scope": "synthetic-persistent-heritable-markers",
+  "seed": "fixed",
+  "opening_period": 0,
+  "opening_basis": "scenario",
+  "opening_held_sites": [],
+  "source": {
+    "source_id": "fictional-record-0",
+    "source_path": "test/month/0",
+    "period": 0,
+    "authority": "projection",
+    "layer": "forward_scenario"
+  },
+  "species_rules": [
+    {
+      "species": "fictional-species",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "egg_periods": 1,
+      "juvenile_periods": 2,
+      "adult_periods": null,
+      "reproduction": {
+        "kind": "oviparous",
+        "gestation_periods": 1,
+        "offspring_per_mother": 2,
+        "male_capacity": 2,
+        "conception_rate": "1",
+        "female_fraction": ".5",
+        "offspring_reserve_fraction": ".5",
+        "allow_underfed_birth": false,
+        "pairings": [
+          {
+            "female_lineage": "female",
+            "male_lineage": "male",
+            "offspring_lineage": "new",
+            "source": {
+              "source_id": "fictional-record-0",
+              "source_path": "test/month/0",
+              "period": 0,
+              "authority": "projection",
+              "layer": "forward_scenario"
+            }
+          }
+        ],
+        "offspring_tracking": "individual"
+      },
+      "diet": {
+        "family": "feed",
+        "unit": "kg",
+        "eligible_grades": [
+          "G2"
+        ],
+        "per_head": {
+          "egg": "0",
+          "juvenile": "1",
+          "adult": "2"
+        }
+      },
+      "mortality": {
+        "egg": {
+          "fed": "0",
+          "underfed": "0"
+        },
+        "juvenile": {
+          "fed": "0",
+          "underfed": "0"
+        },
+        "adult": {
+          "fed": "0",
+          "underfed": "0"
+        }
+      },
+      "harvest_actions": [
+        {
+          "id": "renew",
+          "kind": "renewable",
+          "max_heads_per_site_period": 3,
+          "eligible_sexes": [
+            "female",
+            "male"
+          ],
+          "source": {
+            "source_id": "fictional-record-0",
+            "source_path": "test/month/0",
+            "period": 0,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          },
+          "outputs": [
+            {
+              "family": "fiber",
+              "unit": "g",
+              "flow": "RN",
+              "grade": "G2",
+              "release": "C1",
+              "per_head": ".5"
+            }
+          ]
+        },
+        {
+          "id": "cull",
+          "kind": "terminal",
+          "max_heads_per_site_period": 4,
+          "eligible_sexes": [
+            "female",
+            "male"
+          ],
+          "source": {
+            "source_id": "fictional-record-0",
+            "source_path": "test/month/0",
+            "period": 0,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          },
+          "outputs": [
+            {
+              "family": "hide",
+              "unit": "kg",
+              "flow": "FR",
+              "grade": "G2",
+              "release": "C1",
+              "per_head": "2"
+            },
+            {
+              "family": "bone",
+              "unit": "each",
+              "flow": "BY",
+              "grade": "G2",
+              "release": "C3",
+              "per_head": "1"
+            }
+          ]
+        }
+      ],
+      "chronic_diseases": [
+        {
+          "id": "fantasy-condition",
+          "course": "persistent_individual",
+          "source": {
+            "source_id": "fictional-record-0",
+            "source_path": "test/month/0",
+            "period": 0,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          },
+          "quarantine_required": true,
+          "infection_rates": {
+            "egg": "1",
+            "juvenile": "1",
+            "adult": "1"
+          },
+          "untreated_fatality_rates": {
+            "egg": "0",
+            "juvenile": "0",
+            "adult": "0"
+          },
+          "untreated_recovery_rates": {
+            "egg": "0",
+            "juvenile": "0",
+            "adult": "0"
+          },
+          "treatment": {
+            "source": {
+              "source_id": "fictional-record-0",
+              "source_path": "test/month/0",
+              "period": 0,
+              "authority": "projection",
+              "layer": "forward_scenario"
+            },
+            "family": "fictional-care",
+            "unit": "each",
+            "eligible_grades": [
+              "G2"
+            ],
+            "per_head": "2",
+            "treated_fatality_rates": {
+              "egg": "0",
+              "juvenile": "0",
+              "adult": "0"
+            },
+            "treated_recovery_rates": {
+              "egg": "1",
+              "juvenile": "1",
+              "adult": "1"
+            }
+          }
+        }
+      ],
+      "inheritance": {
+        "source": {
+          "source_id": "fictional-record-0",
+          "source_path": "test/month/0",
+          "period": 0,
+          "authority": "projection",
+          "layer": "forward_scenario"
+        },
+        "loci": [
+          {
+            "id": "mark",
+            "alleles": [
+              "bright",
+              "plain"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "stock_policies": [
+    {
+      "owner": "collective",
+      "site": "forge",
+      "species": "fictional-species",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "min_adults": 2,
+      "min_adult_females": 1,
+      "min_adult_males": 1,
+      "min_reserved_adults": 1,
+      "max_heads": 100,
+      "max_mating_females": 50,
+      "breeding_enabled": true,
+      "harvest_actions": [
+        "renew"
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "f",
+      "owner": "collective",
+      "site": "forge",
+      "species": "fictional-species",
+      "stage": "adult",
+      "sex": "female",
+      "lineage": "female",
+      "count": 1,
+      "reserved": 1,
+      "stage_since": 0,
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "individual_id": "head-f",
+      "genotype": {
+        "mark": [
+          "bright",
+          "bright"
+        ]
+      },
+      "chronic_condition": null
+    },
+    {
+      "id": "m",
+      "owner": "collective",
+      "site": "forge",
+      "species": "fictional-species",
+      "stage": "adult",
+      "sex": "male",
+      "lineage": "male",
+      "count": 1,
+      "reserved": 0,
+      "stage_since": 0,
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "individual_id": "head-m",
+      "genotype": {
+        "mark": [
+          "plain",
+          "plain"
+        ]
+      },
+      "chronic_condition": null
+    }
+  ],
+  "pregnancies": [],
+  "opening_lots": [
+    {
+      "id": "feed-a",
+      "family": "feed",
+      "site": "forge",
+      "owner": "collective",
+      "unit": "kg",
+      "flow": "IN",
+      "grade": "G2",
+      "release": "C1",
+      "quantity": "100",
+      "reserved": "5",
+      "renewable": false,
+      "living": false,
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      }
+    },
+    {
+      "id": "care-a",
+      "family": "fictional-care",
+      "site": "forge",
+      "owner": "collective",
+      "unit": "each",
+      "flow": "IN",
+      "grade": "G2",
+      "release": "C1",
+      "quantity": "5",
+      "reserved": "1",
+      "renewable": false,
+      "living": false,
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      }
+    }
+  ],
+  "registry": [
+    {
+      "family": "feed",
+      "status": "qualified",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "owners": [
+        "collective"
+      ],
+      "sites": [
+        "forge"
+      ],
+      "units": [
+        "kg"
+      ],
+      "flows": [
+        "IN"
+      ],
+      "grades": [
+        "G2"
+      ],
+      "releases": [
+        "C1"
+      ],
+      "qualification": "synthetic-only"
+    },
+    {
+      "family": "fiber",
+      "status": "qualified",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "owners": [
+        "collective"
+      ],
+      "sites": [
+        "forge"
+      ],
+      "units": [
+        "g"
+      ],
+      "flows": [
+        "RN"
+      ],
+      "grades": [
+        "G2"
+      ],
+      "releases": [
+        "C1"
+      ],
+      "qualification": "synthetic-only"
+    },
+    {
+      "family": "hide",
+      "status": "qualified",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "owners": [
+        "collective"
+      ],
+      "sites": [
+        "forge"
+      ],
+      "units": [
+        "kg"
+      ],
+      "flows": [
+        "FR"
+      ],
+      "grades": [
+        "G2"
+      ],
+      "releases": [
+        "C1"
+      ],
+      "qualification": "synthetic-only"
+    },
+    {
+      "family": "bone",
+      "status": "qualified",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "owners": [
+        "collective"
+      ],
+      "sites": [
+        "forge"
+      ],
+      "units": [
+        "each"
+      ],
+      "flows": [
+        "BY"
+      ],
+      "grades": [
+        "G2"
+      ],
+      "releases": [
+        "C3"
+      ],
+      "qualification": "synthetic-only"
+    },
+    {
+      "family": "fictional-care",
+      "status": "qualified",
+      "source": {
+        "source_id": "fictional-record-0",
+        "source_path": "test/month/0",
+        "period": 0,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "owners": [
+        "collective"
+      ],
+      "sites": [
+        "forge"
+      ],
+      "units": [
+        "each"
+      ],
+      "flows": [
+        "IN"
+      ],
+      "grades": [
+        "G2"
+      ],
+      "releases": [
+        "C1"
+      ],
+      "qualification": "synthetic-only"
+    }
+  ],
+  "periods": [
+    {
+      "period": 1,
+      "source": {
+        "source_id": "fictional-record-1",
+        "source_path": "test/month/1",
+        "period": 1,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "held_sites": [],
+      "arrivals": [],
+      "hold_releases": []
+    },
+    {
+      "period": 2,
+      "source": {
+        "source_id": "fictional-record-2",
+        "source_path": "test/month/2",
+        "period": 2,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "held_sites": [
+        "forge"
+      ],
+      "arrivals": [],
+      "hold_releases": [],
+      "chronic_disease_exposures": [
+        {
+          "owner": "collective",
+          "site": "forge",
+          "species": "fictional-species",
+          "disease": "fantasy-condition",
+          "source": {
+            "source_id": "fictional-record-2",
+            "source_path": "test/month/2",
+            "period": 2,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          }
+        }
+      ]
+    },
+    {
+      "period": 3,
+      "source": {
+        "source_id": "fictional-record-3",
+        "source_path": "test/month/3",
+        "period": 3,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "held_sites": [
+        "forge"
+      ],
+      "arrivals": [],
+      "hold_releases": [],
+      "treatment_plans": [
+        {
+          "owner": "collective",
+          "site": "forge",
+          "species": "fictional-species",
+          "disease": "fantasy-condition",
+          "max_heads": 2,
+          "source": {
+            "source_id": "fictional-record-3",
+            "source_path": "test/month/3",
+            "period": 3,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          }
+        }
+      ]
+    },
+    {
+      "period": 4,
+      "source": {
+        "source_id": "fictional-record-4",
+        "source_path": "test/month/4",
+        "period": 4,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "held_sites": [],
+      "arrivals": [],
+      "hold_releases": [
+        {
+          "site": "forge",
+          "authorization": "synthetic release approval",
+          "independent_assay": "synthetic assay",
+          "source": {
+            "source_id": "fictional-record-4",
+            "source_path": "test/month/4",
+            "period": 4,
+            "authority": "projection",
+            "layer": "forward_scenario"
+          }
+        }
+      ]
+    },
+    {
+      "period": 5,
+      "source": {
+        "source_id": "fictional-record-5",
+        "source_path": "test/month/5",
+        "period": 5,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "held_sites": [],
+      "arrivals": [],
+      "hold_releases": []
+    },
+    {
+      "period": 6,
+      "source": {
+        "source_id": "fictional-record-6",
+        "source_path": "test/month/6",
+        "period": 6,
+        "authority": "projection",
+        "layer": "forward_scenario"
+      },
+      "held_sites": [],
+      "arrivals": [],
+      "hold_releases": []
+    }
+  ]
+}
