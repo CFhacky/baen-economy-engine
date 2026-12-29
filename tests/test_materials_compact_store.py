@@ -48,6 +48,14 @@ class CompactStoreAcceptance(unittest.TestCase):
         self.assertTrue(audit["external_anchor_verified"])
         self.assertFalse(audit["canonical"] or audit["ledger_postable"] or audit["campaign_time_advanced"])
         self.assertEqual(audit["checkpoint"],out["checkpoint"])
+        # Independently check the no-receipts commitment path against the
+        # full public export for every fixture (dice, contracts, fractional
+        # balances, lot changes/ancestry, and cross-batch restoration).
+        compact=store.verify(self.path,anchor(out))
+        self.assertEqual(compact["checkpoint"],audit["checkpoint"])
+        self.assertEqual(compact["periods"],[])
+        self.assertEqual(compact["rolls"],[])
+        self.assertTrue(compact["full_history_replayed"] and compact["external_anchor_verified"])
         return out
 
     def test_dice_recurring_cohort_and_quarantine_continuation_exact(self):

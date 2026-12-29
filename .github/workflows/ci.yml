@@ -123,9 +123,10 @@ jobs:
           import unittest
           suite=unittest.TestLoader().loadTestsFromNames([
               "test_materials_store", "test_materials_compact_store",
-              "test_remaining_review_persistence", "test_empire_ops_store"])
+              "test_remaining_review_persistence", "test_empire_ops_store",
+              "test_p3_audit_scaling"])
           result=unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.wasSuccessful() or result.skipped or result.testsRun<30:
+          if not result.wasSuccessful() or result.skipped or result.testsRun<49:
               raise SystemExit(1)
 
       - name: Prepare pinned solver in isolated CI runner

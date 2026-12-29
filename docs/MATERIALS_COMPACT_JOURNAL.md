@@ -129,8 +129,12 @@ checkpoint rows or strip their guards.
 - One new calculator period per newly appended monthly input. Chain scanning,
   current lot/identity state, and receipt generation still scale with the
   accumulated data; this is not constant-wall-time or constant-size storage.
-- Full audit remains intentionally more expensive; streaming batches avoid
-  holding all historical receipts unless explicitly exported.
+- Full audit remains intentionally more expensive. Default commitment-only
+  audit independently recomputes every exact legacy receipt hash (including
+  every lot) without rebuilding historical public result bodies. Explicit
+  receipt export still materializes cumulative receipts. All read-only audit
+  consumers replay a captured snapshot, bound to the captured anchor rather
+  than a moving live head. See [P3 audit follow-up](P3_AUDIT_PERFORMANCE.md).
 - Expired/depleted lots and prior identity keys cannot be silently compacted
   away; preserving genealogy and duplicate receipt rejection takes precedence.
 - This checkpoint is **materials-only**. The private GM's research callback,

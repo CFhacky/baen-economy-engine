@@ -45,8 +45,9 @@ No source policy or campaign quantities are supplied by the calculator.
   connection closes. A concurrent writer may advance the journal during
   verification, but the returned audit remains bound to the captured anchor,
   not the new head. Lock errors become explicit store errors; SQLite uses a
-  five-second busy timeout. This does not change the quadratic replay cost,
-  the v1 store, or recovery/rebase locking.
+  five-second busy timeout. The subsequent P3 optimization and corresponding
+  V1/recovery/rebase locking fixes are documented in
+  [P3 audit follow-up](docs/P3_AUDIT_PERFORMANCE.md).
 
 Existing compact checkpoints bind the calculator revision. Do not fast-resume
 a checkpoint produced by older code; use a reviewed migration/reconciliation.

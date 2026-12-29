@@ -6,10 +6,11 @@ primitives. No built-in species yield, prices, population, or campaign dates.
 from __future__ import annotations
 from dataclasses import dataclass, replace
 from decimal import Decimal, Context, ROUND_DOWN, ROUND_HALF_EVEN, localcontext
+import hashlib
 from typing import Any
 from .source_values import exact_decimal, AuthorityClass, EvidenceLayer, EvidenceReference
 from .stockflow import InventoryPosition, available_quantity
-from .operator_codec import canonical_hash, json_safe
+from .operator_codec import canonical_dumps, canonical_hash, json_safe
 from .operator_dice import _die, classify_3d6
 
 SCHEMA = "tnp.economy.materials-request/1"
@@ -294,7 +295,36 @@ def run_materials(request: dict) -> dict:
         return _run(request)
 
 
-def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _capture=None):
+def _audit_close_hash(period, parent_hash, entries, fin, state, lot_cache):
+    """Exact legacy canonical SHA-256 without re-encoding unchanged lots.
+
+    The cache is private to one independently replayed segment; entries are
+    (immutable Lot object, canonical JSON bytes). Lot changes use replace(),
+    hence a changed object is always re-encoded, including its provenance.
+    No stored receipt, checkpoint hash or caller-supplied digest is trusted.
+    """
+    def encoded(value):
+        return canonical_dumps(value).encode("utf-8")
+
+    def object_bytes(items):
+        return b"{" + b",".join(encoded(key)+b":"+value for key,value in sorted(items.items())) + b"}"
+
+    rows=[]
+    for lot in state["lots"]:
+        cached=lot_cache.get(lot.id)
+        if cached is None or cached[0] is not lot:
+            cached=(lot,encoded(lot))
+            lot_cache[lot.id]=cached
+        rows.append(cached[1])
+    state_bytes=object_bytes({key: (b"["+b",".join(rows)+b"]" if key=="lots" else encoded(value))
+                              for key,value in state.items()})
+    body_bytes=object_bytes(dict(period=encoded(period),parent_hash=encoded(parent_hash),
+                                 entries=encoded(entries),financial=encoded(fin),state=state_bytes))
+    return hashlib.sha256(body_bytes).hexdigest()
+
+
+def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _capture=None,
+         _audit_commitments_only=False):
     # Only the internal, non-posting GM timeline supplies a trusted host
     # callback, never a request field. Ordinary material/store replay remains
     # entirely declarative and keeps its original hashes.
@@ -305,6 +335,11 @@ def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _cap
     # no portable materials checkpoint can authorize resuming those callbacks.
     need((after_close is None and _opening_research_cash is None) or (_resume is None and _capture is None),
          "research hook cannot use a materials-only checkpoint")
+    # No public request can select this path. It produces only independently
+    # recomputed period commitments (not a public material result/receipt).
+    need(not _audit_commitments_only or (_capture is not None and after_close is None
+         and _opening_research_cash is None), "commitment replay requires internal material capture")
+    lot_cache={} if _audit_commitments_only else None
     need(isinstance(r,dict) and r.get("schema")==SCHEMA,"wrong materials schema")
     mode = r["mode"]; need(mode in {"preview","replay"},"only preview or replay")
     scope = label(r["scope"]); opening_period=integer(r["opening_period"],"opening period")
@@ -709,12 +744,24 @@ def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _cap
             fin["after_close_research"]={"commercial_cash":commercial_cash,
                  "research_spent":commercial_cash.research-cash.research,
                  "committed_after":cash.committed,"uncommitted_after":cash.research-cash.committed}
-        body=json_safe(dict(period=period,parent_hash=parent_hash,entries=entries,financial=fin,state=state))
-        body["state_hash"]=canonical_hash(body);parent_hash=body["state_hash"];history.append(body)
+        if _audit_commitments_only:
+            close=_audit_close_hash(period,parent_hash,entries,fin,state,lot_cache)
+            history.append(dict(period=period,parent_hash=parent_hash,state_hash=close))
+            parent_hash=close
+        else:
+            body=json_safe(dict(period=period,parent_hash=parent_hash,entries=entries,financial=fin,state=state))
+            body["state_hash"]=canonical_hash(body);parent_hash=body["state_hash"];history.append(body)
     if _capture is not None:
         from .materials_checkpoint_state import capture_state
         _capture(capture_state(r,period,parent_hash,lots,cash,cohorts,seen,
                                recovery_seen,purchase_documents,contract_book))
+    if _audit_commitments_only:
+        # The audit uses the exact per-period and dice commitments and captured
+        # continuation state, not a duplicate cumulative public result hash.
+        return json_safe(dict(schema="tnp.internal.materials-audit-commitments/1",
+                              periods=history,rolls=rolls,canonical=False,
+                              campaign_time_advanced=False,ledger={"postable":False},
+                              notion={"write_attempted":False}))
     result=json_safe(dict(schema=RESULT_SCHEMA,mode=mode,scope=scope,request_hash=request_hash,
                           periods=history,rolls=rolls,canonical=False,campaign_time_advanced=False,
                           ledger={"transaction_count":0,"posting_count":0,"postable":False},

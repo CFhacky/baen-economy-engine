@@ -95,7 +95,7 @@ def _connect(path: Path, *, create: bool = False) -> sqlite3.Connection:
     # Mode rw fails if the intended private file has disappeared.
     uri = path.resolve().as_uri() + "?mode=rw"
     try:
-        db = sqlite3.connect(path if create else uri, uri=not create, isolation_level=None)
+        db = sqlite3.connect(path if create else uri, uri=not create, isolation_level=None, timeout=5.0)
         try:
             db.execute("PRAGMA synchronous=EXTRA")
             if not create:
@@ -118,6 +118,30 @@ def _integrity(db):
               "SQLite integrity foreign key check failed")
     except sqlite3.Error as exc:
         raise MaterialsStoreError("SQLite integrity check could not complete") from exc
+
+
+@contextmanager
+def _audit_snapshot(path: Path):
+    """Copy the consistent V1 snapshot to private temporary SQLite storage.
+
+    Legacy results are potentially large cumulative JSON, so use a file-backed
+    SQLite backup rather than keeping all copies in RAM. Source integrity is
+    verified under the same read transaction as the copy. The long independent
+    replay then runs only on the temporary copy, allowing live appends.
+    """
+    with tempfile.TemporaryDirectory(prefix="materials-v1-audit-") as directory:
+        with closing(sqlite3.connect(Path(directory)/"snapshot.sqlite",isolation_level=None,
+                                     timeout=5.0)) as snapshot:
+            try:
+                with closing(_connect(path)) as source:
+                    source.execute("BEGIN")
+                    _integrity(source)
+                    source.backup(snapshot)
+                    source.execute("COMMIT")
+                _integrity(snapshot)
+            except sqlite3.OperationalError as exc:
+                raise MaterialsStoreError("materials store audit could not capture snapshot") from exc
+            yield snapshot
 
 
 def _destination_available(path):
@@ -389,15 +413,10 @@ def verify(path: Path | str, expected_close: str | None = None, *,
     policy and provenance that may not change the physical close. Neither
     optional expected hash replaces the deterministic integrity audit.
     """
-    db = _connect(Path(path))
-    try:
-        db.execute("BEGIN")
-        _integrity(db)
+    with _audit_snapshot(Path(path)) as db:
         _, result, _, _ = _verify(db, expected_close=expected_close,
                                  expected_result_hash=expected_result_hash)
         return result
-    finally:
-        db.close()
 
 
 def append(path: Path | str, expected_close: str, periods: list[dict], *,
@@ -415,6 +434,8 @@ def append(path: Path | str, expected_close: str, periods: list[dict], *,
         _stage_v1_anchor(anchor_file, result)
         db.execute("COMMIT")
         return result
+    except sqlite3.OperationalError as exc:
+        raise MaterialsStoreError("materials store append could not complete") from exc
     finally:
         db.close()  # No commit on error: SQLite rolls back the transaction.
 
@@ -430,9 +451,7 @@ def recover(path: Path | str, expected_close: str, periods: list[dict], *,
     _need(type(periods) is list and bool(periods), "recover requires intended new periods")
     _need(type(expected_close) is str and type(expected_result_hash) is str,
           "recover requires both prior close and result hash")
-    with closing(_connect(Path(path))) as db:
-        db.execute("BEGIN")
-        _integrity(db)
+    with _audit_snapshot(Path(path)) as db:
         head_request, result, seq, _ = _verify(db)
         _need(seq > 1, "no appended version to recover")
         prior = db.execute("SELECT close_hash,result_hash,request_json FROM versions WHERE seq=?",
@@ -447,9 +466,7 @@ def recover(path: Path | str, expected_close: str, periods: list[dict], *,
 
 def recover_init(path: Path | str, request: dict) -> dict:
     """Recover lost initialization output from the independently retained request."""
-    with closing(_connect(Path(path))) as db:
-        db.execute("BEGIN")
-        _integrity(db)
+    with _audit_snapshot(Path(path)) as db:
         head_request, result, seq, _ = _verify(db)
         _need(seq == 1 and canonical_dumps(head_request) == canonical_dumps(request),
               "committed journal does not equal intended opening request")

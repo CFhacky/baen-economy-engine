@@ -162,12 +162,13 @@ def _anchor(opening_hash, seq, chain_hash, close, state_hash, calc):
                                seq=seq, chain_hash=chain_hash, close_hash=close, state_hash=state_hash))
 
 
-def _segment(opening, periods, state=None):
+def _segment(opening, periods, state=None, *, commitments_only=False):
     _assert_source_unchanged()
     need(type(periods) is list and 1 <= len(periods) <= MAX_APPEND_PERIODS, "invalid segment length")
     captured = []
     with localcontext(Context(prec=64)):
-        result = _run(dict(opening, periods=periods), _resume=state, _capture=captured.append)
+        result = _run(dict(opening, periods=periods), _resume=state, _capture=captured.append,
+                      _audit_commitments_only=commitments_only)
     need(len(captured)==1 and not result["canonical"] and not result["campaign_time_advanced"]
          and not result["ledger"]["postable"] and not result["notion"]["write_attempted"],
          "invalid calculator checkpoint or postable result")
@@ -311,12 +312,22 @@ def append(path, expected_anchor, periods, *, anchor_file=None):
         raise Error("compact journal append could not complete") from exc
 
 
-def _audit(db, read, expected_anchor, include_receipts, *, prefix_anchor=None):
-    return _audit_rows(db.execute("SELECT * FROM periods ORDER BY seq").fetchall(),
-                       read, expected_anchor, include_receipts, prefix_anchor=prefix_anchor)
+def _audit_snapshot(path, expected_anchor=None):
+    """Copy and authenticate one consistent snapshot; never replay under lock."""
+    try:
+        with closing(_connect(Path(path))) as db:
+            db.execute("BEGIN")
+            read=_read(db,expected_anchor)
+            v1._integrity(db)
+            snapshot=db.execute("SELECT * FROM periods ORDER BY seq").fetchall()
+            db.execute("COMMIT")
+        return read,snapshot
+    except sqlite3.OperationalError as exc:
+        raise Error("compact journal audit could not capture snapshot") from exc
 
 
-def _audit_rows(snapshot, read, expected_anchor, include_receipts, *, prefix_anchor=None):
+def _audit_rows(snapshot, read, expected_anchor, include_receipts, *, prefix_anchor=None,
+                receipt_start=0):
     opening,oh,stored,seq,chain,anchor,calc=read
     audit_state=None
     audit_chain=_genesis(oh)
@@ -325,14 +336,18 @@ def _audit_rows(snapshot, read, expected_anchor, include_receipts, *, prefix_anc
     # Recovery independently recomputes the prior checkpoint in the same
     # replay, stopping a batch exactly at the externally anchored boundary.
     while True:
-        size=AUDIT_BATCH
+        # Commitments require much less memory than exported cumulative bodies,
+        # so replay them in bounded larger segments. Recovery needs full bodies
+        # only for the exact intended suffix, not the independently audited prefix.
+        export=include_receipts and offset>=receipt_start
+        size=AUDIT_BATCH if export else MAX_APPEND_PERIODS
         if prefix_anchor is not None and offset<prefix_anchor[0]:
             size=min(size,prefix_anchor[0]-offset)
         rows=snapshot[offset:offset+size]
         if not rows:
             break
         inputs=[_decode(row[2],row[3]) for row in rows]
-        result,audit_state=_segment(opening,inputs,audit_state)
+        result,audit_state=_segment(opening,inputs,audit_state,commitments_only=not export)
         reproduced=list(_rows(inputs,result,offset,audit_chain))
         need(reproduced==rows,"historical receipt or dice does not reproduce")
         offset+=len(rows); audit_chain=reproduced[-1][7]
@@ -340,7 +355,7 @@ def _audit_rows(snapshot, read, expected_anchor, include_receipts, *, prefix_anc
             prior=_anchor(oh,offset,audit_chain,audit_state["close_hash"],
                           canonical_hash(audit_state),calc)
             need(prior==prefix_anchor[1], "stale or wrong retained prior checkpoint anchor")
-        if include_receipts:
+        if export:
             all_periods.extend(result["periods"]); all_rolls.extend(result["rolls"])
     need(offset==seq and audit_chain==chain and canonical_dumps(audit_state)==canonical_dumps(stored),
          "checkpoint calculation state does not reproduce")
@@ -355,20 +370,8 @@ def verify(path, expected_anchor=None, *, include_receipts=False):
     without one this verifies internal reproducibility, not external trust.
     Optional receipt export reproduces exact historical period bodies and dice.
     """
-    try:
-        # Capture an internally consistent, anchor-authenticated immutable read
-        # snapshot under a short transaction. The long deterministic replay
-        # neither touches the live DB nor prevents a concurrent writer.
-        with closing(_connect(Path(path))) as db:
-            db.execute("BEGIN")
-            read=_read(db,expected_anchor)
-            v1._integrity(db)
-            snapshot=db.execute("SELECT * FROM periods ORDER BY seq").fetchall()
-            db.execute("COMMIT")
-        return _audit_rows(snapshot,read,expected_anchor,include_receipts)
-    except sqlite3.OperationalError as exc:
-        raise Error("compact journal audit could not capture snapshot") from exc
-
+    read,snapshot=_audit_snapshot(path,expected_anchor)
+    return _audit_rows(snapshot,read,expected_anchor,include_receipts)
 
 def recover(path, expected_anchor, periods):
     """Recover lost output only for an exact, independently anchored append.
@@ -380,40 +383,31 @@ def recover(path, expected_anchor, periods):
     _hash_string(expected_anchor)
     need(type(periods) is list and 1<=len(periods)<=MAX_APPEND_PERIODS,
          "recover requires intended append periods")
-    with closing(_connect(Path(path))) as db:
-        db.execute("BEGIN")
-        read=_read(db)
-        opening,_,_,seq,*_=read
-        prefix=seq-len(periods)
-        need(prefix>0, "no committed append after retained prior checkpoint")
-        tail=db.execute("SELECT input_json FROM periods WHERE seq>? ORDER BY seq", (prefix,)).fetchall()
-        need(tail==[(canonical_dumps(p),) for p in periods],
-             "committed tail does not equal intended append packet")
-        out=_audit(db,read,None,True,prefix_anchor=(prefix,expected_anchor))
-        out["operation"]="recover"
-        out["external_anchor_verified"]=True
-        out["periods"]=out["periods"][prefix:]
-        out["rolls"]=[r for r in out["rolls"] if r["period"]>opening["opening_period"]+prefix]
-        return out
-
+    read,snapshot=_audit_snapshot(path)
+    opening,_,_,seq,*_=read
+    prefix=seq-len(periods)
+    need(prefix>0, "no committed append after retained prior checkpoint")
+    need([row[2] for row in snapshot[prefix:]]==[canonical_dumps(p) for p in periods],
+         "committed tail does not equal intended append packet")
+    out=_audit_rows(snapshot,read,None,True,prefix_anchor=(prefix,expected_anchor),
+                    receipt_start=prefix)
+    out["operation"]="recover"
+    out["external_anchor_verified"]=True
+    return out
 
 def recover_init(path, request):
     """Recover initialization output from the independently retained opening."""
     need(type(request) is dict and type(request.get("periods")) is list and
          1<=len(request["periods"])<=MAX_APPEND_PERIODS, "invalid intended opening request")
-    with closing(_connect(Path(path))) as db:
-        db.execute("BEGIN")
-        read=_read(db)
-        opening,_,_,seq,*_=read
-        need(canonical_dumps(opening)==canonical_dumps(v1._opening(request)) and
-             seq==len(request["periods"]) and
-             db.execute("SELECT input_json FROM periods ORDER BY seq").fetchall()==
-             [(canonical_dumps(p),) for p in request["periods"]],
-             "committed journal does not equal intended opening request")
-        out=_audit(db,read,None,True)
-        out["operation"]="recover-init"
-        return out
-
+    read,snapshot=_audit_snapshot(path)
+    opening,_,_,seq,*_=read
+    need(canonical_dumps(opening)==canonical_dumps(v1._opening(request)) and
+         seq==len(request["periods"]) and
+         [row[2] for row in snapshot]==[canonical_dumps(p) for p in request["periods"]],
+         "committed journal does not equal intended opening request")
+    out=_audit_rows(snapshot,read,None,True)
+    out["operation"]="recover-init"
+    return out
 
 def rebase_calculator(source, destination, expected_anchor, *, anchor_file=None):
     """Audit every close on the running calculator before creating a new journal.
@@ -426,37 +420,33 @@ def rebase_calculator(source, destination, expected_anchor, *, anchor_file=None)
     _hash_string(expected_anchor)
     destination=Path(destination)
     v1._validate_anchor_destination(destination,anchor_file)
-    with closing(_connect(Path(source))) as old:
-        old.execute("BEGIN")
-        v1._integrity(old)
-        read=_read(old,expected_anchor)
-        opening,oh,state,seq,chain,prior_anchor,prior_calc=read
-        _audit(old,read,expected_anchor,False)
-        calc=calculator_hash()
-        need(calc!=prior_calc,"calculator revision unchanged; rebase unnecessary")
-        with v1._staged_database(destination) as staged, closing(_connect(staged,create=True)) as new:
-            new.executescript(SCHEMA_SQL)
-            new.execute("BEGIN IMMEDIATE")
-            new.execute("INSERT INTO metadata VALUES(1,?,?,?,?)", (SCHEMA,canonical_dumps(opening),oh,calc))
-            new.executemany("INSERT INTO periods VALUES(?,?,?,?,?,?,?,?)",old.execute("SELECT * FROM periods ORDER BY seq"))
-            raw=canonical_dumps(state); sh=digest(raw)
-            anchor=_anchor(oh,seq,chain,state["close_hash"],sh,calc)
-            new.execute("INSERT INTO checkpoint VALUES(1,?,?,?,?)",(seq,raw,sh,anchor))
-            _read(new,anchor)
-            _stage_anchor_file(anchor_file,state,anchor)
-            new.execute("COMMIT")
-        out=_output("rebase-calculator",state,seq,anchor,calc,audited=True)
-        out["prior_anchor_verified"]=True
-        out["prior_anchor"]=prior_anchor
-        out["prior_calculator_hash"]=prior_calc
-        return out
+    read,snapshot=_audit_snapshot(source,expected_anchor)
+    opening,oh,state,seq,chain,prior_anchor,prior_calc=read
+    _audit_rows(snapshot,read,expected_anchor,False)
+    calc=calculator_hash()
+    need(calc!=prior_calc,"calculator revision unchanged; rebase unnecessary")
+    with v1._staged_database(destination) as staged, closing(_connect(staged,create=True)) as new:
+        new.executescript(SCHEMA_SQL)
+        new.execute("BEGIN IMMEDIATE")
+        new.execute("INSERT INTO metadata VALUES(1,?,?,?,?)", (SCHEMA,canonical_dumps(opening),oh,calc))
+        new.executemany("INSERT INTO periods VALUES(?,?,?,?,?,?,?,?)",snapshot)
+        raw=canonical_dumps(state); sh=digest(raw)
+        anchor=_anchor(oh,seq,chain,state["close_hash"],sh,calc)
+        new.execute("INSERT INTO checkpoint VALUES(1,?,?,?,?)",(seq,raw,sh,anchor))
+        _read(new,anchor)
+        _stage_anchor_file(anchor_file,state,anchor)
+        new.execute("COMMIT")
+    out=_output("rebase-calculator",state,seq,anchor,calc,audited=True)
+    out["prior_anchor_verified"]=True
+    out["prior_anchor"]=prior_anchor
+    out["prior_calculator_hash"]=prior_calc
+    return out
+
 
 def migrate_v1(source, destination, expected_close, expected_result_hash, *, anchor_file=None):
     """Independently verify old journal and copy its exact history, never overwrite it."""
     _hash_string(expected_close); _hash_string(expected_result_hash)
-    with closing(v1._connect(Path(source))) as db:
-        db.execute("BEGIN")
-        v1._integrity(db)
+    with v1._audit_snapshot(Path(source)) as db:
         request, original, _, _ = v1._verify(db, expected_close=expected_close,
                                              expected_result_hash=expected_result_hash)
     opening={k:v for k,v in request.items() if k!="periods"}
