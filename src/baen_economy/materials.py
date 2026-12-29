@@ -294,15 +294,16 @@ def run_materials(request: dict) -> dict:
         return _run(request)
 
 
-def _run(r, *, after_close=None, _resume=None, _capture=None):
+def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _capture=None):
     # Only the internal, non-posting GM timeline supplies a trusted host
     # callback, never a request field. Ordinary material/store replay remains
     # entirely declarative and keeps its original hashes.
-    need(after_close is None or r.get("mode")=="preview", "research hook requires preview mode")
+    need((after_close is None and _opening_research_cash is None) or r.get("mode")=="preview",
+         "research hook requires preview mode")
     # Resume/capture are trusted internal arguments of the compact journal,
     # never request fields. GM callbacks have separate private engine state;
     # no portable materials checkpoint can authorize resuming those callbacks.
-    need(after_close is None or (_resume is None and _capture is None),
+    need((after_close is None and _opening_research_cash is None) or (_resume is None and _capture is None),
          "research hook cannot use a materials-only checkpoint")
     need(isinstance(r,dict) and r.get("schema")==SCHEMA,"wrong materials schema")
     mode = r["mode"]; need(mode in {"preview","replay"},"only preview or replay")
@@ -356,6 +357,21 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                   "cash":cash,"cohorts":cohorts,"source":r["opening_source"]}
     if "opening_contracts" in r:
         opening_body["contracts"]=r["opening_contracts"]
+    opening_research=None
+    if _opening_research_cash is not None:
+        # Bind the adjustment as its own projection, not a replacement for
+        # the actual source or the caller's opening cash. The trusted GM has
+        # already performed the authorized research in an independent ledger.
+        next_cash=Cash.parse(_opening_research_cash)
+        need((next_cash.free,next_cash.restricted,next_cash.audit_hold)==
+             (cash.free,cash.restricted,cash.audit_hold),"opening research changed protected commercial cash")
+        need(next_cash.research<=cash.research and
+             next_cash.research-next_cash.committed<=cash.research-cash.committed,
+             "opening research created or released funds")
+        opening_research={"opening_cash":cash,"post_research_cash":next_cash,
+                          "research_spent":cash.research-next_cash.research}
+        opening_body["opening_research"]=opening_research
+        cash=next_cash
     parent_hash=canonical_hash(opening_body)
     previous_period=opening_period
     if _resume is not None:
@@ -703,6 +719,8 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                           periods=history,rolls=rolls,canonical=False,campaign_time_advanced=False,
                           ledger={"transaction_count":0,"posting_count":0,"postable":False},
                           notion={"write_attempted":False,"applied_count":0}))
+    if opening_research is not None:
+        result["opening_research"]=json_safe(opening_research)
     if registry is not None: result["registry_coverage"]=registry.coverage()
     result["result_hash"]=canonical_hash(result)
     return result

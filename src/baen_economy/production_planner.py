@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 from decimal import Decimal, Context, localcontext
+from fractions import Fraction
 from functools import reduce
-from math import gcd, isfinite
+from math import gcd, isfinite, lcm
 
 from .materials import (SCHEMA, Cash, Lot, MaterialsError, ZERO, evidence,
                         integer, label, money, need, num, run_materials)
@@ -35,12 +36,13 @@ SOLVER_REPORTED_OPTIMAL = "solver_reported_optimal"
 def _solver():
     try:
         import scipy
-        from scipy.optimize import milp, Bounds, LinearConstraint
+        from scipy.optimize import Bounds, LinearConstraint
         import numpy as np
     except ImportError as exc:
         raise MaterialsError("production planner requires optional dependency: pip install 'baen-economy-engine[optimizer]'") from exc
     need(scipy.__version__ == SCIPY_VERSION, f"unverified SciPy version: {scipy.__version__}; expected {SCIPY_VERSION}")
-    return scipy, milp, Bounds, LinearConstraint, np
+    from .solver_runtime import isolated_milp
+    return scipy, isolated_milp, Bounds, LinearConstraint, np
 
 
 def _integer_row(values: list[Decimal]) -> list[int]:
@@ -77,6 +79,126 @@ def _product(raw):
     return tuple(label(raw[k]) for k in ("owner","site","family","unit","grade","release"))
 
 
+def _quantity_scale(values):
+    values = [v for v in values if v]
+    if not values:
+        return Decimal(1)
+    place = Decimal(10) ** min(v.as_tuple().exponent for v in values)
+    ints = [int(v / place) for v in values]
+    need(all(Decimal(i)*place == v for i,v in zip(ints,values)),
+         "production quantity lattice could not be represented exactly")
+    return Decimal(reduce(gcd, (abs(i) for i in ints))) * place
+
+
+def _utility_vector(utility):
+    """An exact rational utility row; batch priority can be prorated."""
+    fractions = [Fraction(v) for v in utility]
+    denom = 1
+    for value in fractions:
+        denom = lcm(denom, value.denominator)
+        need(denom.bit_length() <= 8192, "optimizer utility lattice exceeds supported range")
+    ints = [v.numerator * (denom // v.denominator) for v in fractions]
+    divisor = reduce(gcd, (abs(v) for v in ints), 0) or 1
+    row = [v // divisor for v in ints]
+    need(all(abs(v) <= MAX_COEFFICIENT for v in row),
+         "optimizer exact utility coefficient range too large; use a justified coarser weight")
+    return row
+
+
+def _utility_report(value):
+    """Preserve the old decimal field and expose an exact rational receipt."""
+    value = Fraction(value)
+    decimal = Decimal(value.numerator) / Decimal(value.denominator)
+    return decimal, dict(numerator=str(value.numerator), denominator=str(value.denominator))
+
+
+def _batch_columns(model, *, paired_nets=None, lattice_extras=None):
+    """Generate integral batches plus, when needed, separately credited output.
+
+    Gross output remains in inventory. Only credited output counts against
+    confirmed demand or utility; surplus is a bounded, uncredited quantity.
+    """
+    paired_nets = paired_nets or {}
+    lattice_extras = lattice_extras or {}
+    caps = dict(model["capacities"])
+    columns = []
+    scales, surplus_caps = {}, {}
+    outputs = {}
+    for t,u in zip(model["templates"],model["measures"]):
+        oid=t["demand_id"]
+        outputs.setdefault(oid,[]).append(u[("order",oid)])
+    for oid,(_,q) in model["orders"].items():
+        requested = model["requested_surplus"].get(oid)
+        quantities = [q,*outputs.get(oid,()),*lattice_extras.get(oid,())]
+        if requested is not None:
+            quantities.append(requested)
+        scale = _quantity_scale(quantities)
+        net = paired_nets.get(oid,q)
+        limit = requested if requested is not None else max(ZERO,max(outputs.get(oid,[ZERO]))-scale)
+        if not net:
+            limit = ZERO
+        scales[oid] = scale
+        surplus_caps[oid] = limit
+        if limit:
+            caps[("surplus",oid)] = limit
+    for t,raw,weight,cost,bound in zip(model["templates"],model["measures"],model["objectives"],
+                                        model["per_cost"],model["upper"]):
+        oid=t["demand_id"]; eid=t["event"]["id"]
+        q=model["orders"][oid][1]; net=paired_nets.get(oid,q)
+        use=dict(raw); out=use[("order",oid)]
+        scale=scales[oid]; limit=surplus_caps[oid]
+        upper=min(bound,int((net+limit)//out)) if net else 0
+        if oid in paired_nets:
+            caps[("fulfillment",oid)]=net
+        if not limit:
+            if oid in paired_nets:
+                use[("fulfillment",oid)] = out
+            columns.append(dict(key=("batch",eid),use=use,utility=weight,cost=cost,upper=upper,
+                                batches=1))
+        else:
+            # A credit variable is limited by completed output of its own
+            # candidate. Credit cannot be manufactured from another recipe.
+            del use[("order",oid)]
+            use[("surplus",oid)] = out
+            link=("production_credit",eid)
+            caps[link]=ZERO
+            use[link]=-out
+            columns.append(dict(key=("batch",eid),use=use,utility=ZERO,cost=cost,upper=upper,batches=1))
+            credit={("order",oid):scale,("surplus",oid):-scale,link:scale}
+            if oid in paired_nets:
+                credit[("fulfillment",oid)] = scale
+            credit_bound=int(min(net,Decimal(upper)*out)//scale)
+            need(credit_bound<=MAX_COEFFICIENT, "production fulfillment bound outside supported range")
+            columns.append(dict(key=("production_credit",eid),use=credit,
+                                utility=Fraction(weight)*Fraction(scale)/Fraction(out),
+                                cost=ZERO,upper=credit_bound,batches=0))
+    return columns,caps,surplus_caps
+
+
+def _fulfillment(model, columns, counts, surplus_caps):
+    batches={c["key"][1]:n for c,n in zip(columns,counts) if c["key"][0]=="batch"}
+    gross, credited = {}, {}
+    for t,u in zip(model["templates"],model["measures"]):
+        oid=t["demand_id"]; eid=t["event"]["id"]
+        gross[oid] = gross.get(oid,ZERO) + u[("order",oid)] * batches[eid]
+    for col,n in zip(columns,counts):
+        if col["key"][0] not in {"batch","production_credit"}:
+            continue
+        for k,v in col["use"].items():
+            if k[0]=="order":
+                credited[k[1]]=credited.get(k[1],ZERO) + Decimal(n)*v
+    rows=[]
+    for oid,(product,q) in sorted(model["orders"].items()):
+        made=gross.get(oid,ZERO); filled=credited.get(oid,ZERO)
+        surplus=made-filled
+        need(ZERO<=filled<=q and ZERO<=surplus<=surplus_caps[oid],
+             "production output and confirmed fulfillment do not reconcile")
+        rows.append(dict(order_id=oid,product=list(product),requested=q,
+                         produced=made,credited=filled,surplus=surplus,
+                         surplus_cap=surplus_caps[oid],unfilled=q-filled))
+    return rows
+
+
 def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_only=False) -> dict:
     need(isinstance(request,dict) and request.get("schema")==SCHEMA and request.get("mode")=="preview",
          "production planning requires a materials preview request")
@@ -97,6 +219,7 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_o
     need(type(demand) is list and (_model_only or bool(demand)) and len(demand)<=MAX_ORDERS,
          "invalid confirmed demand list")
     orders = {}
+    requested_surplus = {}
     for order in demand:
         oid = label(order["id"]); need(oid not in orders,"duplicate confirmed order")
         label(order["buyer"]); need(order["buyer"] not in owners and order["owner"] in owners,
@@ -114,6 +237,8 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_o
         # stock committed to this order, not gross request or speculative sales.
         q = num(order["net_unfilled"],"confirmed net unfilled quantity")
         orders[oid]=(p,q)
+        if "surplus_cap" in order:
+            requested_surplus[oid] = num(order["surplus_cap"],"authorized unallocated finished stock surplus")
     need(type(candidates) is list and (_model_only or bool(candidates)) and len(candidates)<=MAX_VARIABLES,
          "invalid qualified process candidate list")
     templates = sorted(deepcopy(candidates), key=lambda c:label(c["event"]["id"]))
@@ -170,15 +295,46 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_o
         maximum = int(recipe_cap)
         # Per-column bound is exact and avoids huge solver search spaces.
         for k,v in use.items():
-            if v: maximum=min(maximum,int(capacities[k]//v))
+            if v and k[0] != "order": maximum=min(maximum,int(capacities[k]//v))
         need(0<=maximum<=MAX_COEFFICIENT,"batch bound outside supported range")
         upper.append(maximum)
+    model=dict(templates=templates, capacities=capacities, measures=measures,
+               objectives=objectives, per_cost=per_cost, upper=upper,
+               orders=orders,requested_surplus=requested_surplus)
     if _model_only:
         # Internal model with exact rows shared by the standalone and joint
         # optimizer; no selected events or independent resource authority.
-        return dict(templates=templates, capacities=capacities, measures=measures,
-                    objectives=objectives, per_cost=per_cost, upper=upper,
-                    orders=orders)
+        return model
+    columns,caps,surplus_caps=_batch_columns(model)
+    if any(surplus_caps.values()):
+        # Shared exact lexicographic optimizer; import only at runtime to
+        # avoid circular model construction. Batch count is a tie-break
+        # after credited utility and cost, so zero-cost surplus isn't inflated.
+        from .economy_optimizer import _solve
+        selection,value,_,version=_solve(columns,caps,minimize_batches=True)
+        credited=_fulfillment(model,columns,selection,surplus_caps)
+        chosen={c["key"][1]:n for c,n in zip(columns,selection) if c["key"][0]=="batch"}
+        plan=[dict(t["event"],batches=str(chosen[t["event"]["id"]]),
+                   cost=str(Decimal(chosen[t["event"]["id"]])*c))
+              for t,c in zip(templates,per_cost) if chosen[t["event"]["id"]]]
+        execution=deepcopy(request);execution["periods"][0]["events"]=plan
+        verified=run_materials(execution)
+        objective,exact=_utility_report(value)
+        body={"schema":"tnp.economy.production-plan/1","mode":"preview","canonical":False,
+              "solver":{"implementation":"scipy.optimize.milp/HiGHS","version":version,
+                        "status":SOLVER_REPORTED_OPTIMAL,"exact_feasibility":True,"presolve":False,
+                        "time_limit_seconds":SOLVER_TIME_LIMIT_SECONDS,"exact_global_optimality_proof":False},
+              "planned_batches":chosen,"objective":objective,"objective_exact":exact,
+              "production_fulfillment":credited,
+              "resource_audit":[dict(resource=list(k),capacity=caps[k],
+                   used=sum((Decimal(n)*col["use"].get(k,ZERO) for n,col in zip(selection,columns)),ZERO))
+                   for k in sorted(caps)],
+              "events":plan,"request":execution,"materials_result":verified,
+              "input_hash":canonical_hash({"request":request,"candidates":templates,"demand":demand})}
+        body=json_safe(body);body["result_hash"]=canonical_hash(body);return body
+    # Preserve the original simple batch-only model, objective, and receipt
+    # when all demand quantities admit a zero-surplus lattice.
+    upper=[col["upper"] for col in columns]
     scipy,milp,Bounds,LinearConstraint,np=_solver()
     keys=sorted(capacities)
     lhs=[]; rhs=[]
@@ -194,6 +350,7 @@ def _plan(request: dict, candidates: list[dict], demand: list[dict], *, _model_o
                 constraints=LinearConstraint(np.asarray(lhs,dtype=float), -np.inf, np.asarray(rhs,dtype=float)) if lhs else None,
                 options=dict(SOLVER_OPTIONS))
     need(result.success and result.status==0 and result.x is not None,"upstream optimizer did not establish a solution")
+    need(len(result.x)==len(templates), "optimizer returned wrong number of variables")
     counts=[]
     for raw,limit in zip(result.x,upper):
         need(isfinite(raw) and abs(raw-round(raw))<=1e-7,"upstream returned noninteger batch count")

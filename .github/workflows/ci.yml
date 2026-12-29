@@ -106,6 +106,43 @@ jobs:
             reports/materials-compact-performance.json
           if-no-files-found: error
 
+  windows-journal:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: 'src;tests'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise actual native Windows journal cleanup and recovery
+        shell: python
+        run: |
+          import unittest
+          suite=unittest.TestLoader().loadTestsFromNames([
+              "test_materials_store", "test_materials_compact_store",
+              "test_remaining_review_persistence", "test_empire_ops_store"])
+          result=unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun<30:
+              raise SystemExit(1)
+
+      - name: Prepare pinned solver in isolated CI runner
+        run: python -m pip install scipy==1.17.0
+      - name: Exercise native solver process isolation on Windows
+        shell: python
+        run: |
+          import unittest
+          import scipy
+          assert scipy.__version__ == "1.17.0"
+          suite=unittest.TestLoader().loadTestsFromNames([
+              "test_native_solver_isolation", "test_production_procurement_review"])
+          result=unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun<10:
+              raise SystemExit(1)
+
+
   sandbox-products-e2e:
     runs-on: ubuntu-latest
     steps:

@@ -137,6 +137,26 @@ reduce headroom. Stale/unsigned records are rejected.
    procurement proposals, demand balances, and cash commitment/headroom
    reconciliation with zero placed orders.
 
+### Optional exact standalone sourcing
+
+Set `controls.allocation_strategy: "exact_integer_optimizer"` and
+`controls.procurement_weights` to a mapping of exactly the confirmed demand
+IDs, each with a positive exact and comparable utility per unit. The
+standalone API (including demand-rule derivation) then invokes the qualified
+joint SciPy/HiGHS model with no manufacturing demands, maximizing weighted
+coverage and minimizing purchase commitments among equal-utility solutions.
+The same independent procurement reconciliation produces the proposal
+receipt; no order is signed, no receipt is fabricated, and no commitment is
+paid. All quote minimum increments, lead times, delegation and operating
+fund restrictions still apply. A solver error or funding gap fails closed;
+there is no greedy fallback pretending to be optimal. Weights cannot be
+inferred safely across unlike units or policy priorities; supply them
+explicitly. `allocation_solver` and `allocation_objective` expose the
+numerical optimizer receipt. The established priority/deadline allocator
+remains dependency-free by default and retains its prior receipt format.
+The optimized path is also usable from GM controls, subject to the GM's
+separate source/authority gates.
+
 The priority policy is deterministic and feasible, not a claim of globally
 optimal combinatorial sourcing. Supplier splitting is restricted by aggregate
 vendor ceiling; stock excess, expired quotes, missed demand and insufficient

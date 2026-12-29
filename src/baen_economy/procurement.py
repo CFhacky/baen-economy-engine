@@ -102,6 +102,17 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
     lots = sorted([Lot.parse(r, opening, "preview") for r in request["opening_lots"]],
                   key=lambda lot: lot.id)
     available = {lot.id: lot.available for lot in lots}
+    allocation_strategy = controls.get("allocation_strategy", "greedy_priority")
+    need(isinstance(allocation_strategy,str) and allocation_strategy in {"greedy_priority","exact_integer_optimizer"},
+         "unsupported procurement allocation strategy")
+    weights = controls.get("procurement_weights")
+    if allocation_strategy == "exact_integer_optimizer":
+        need(isinstance(weights,dict) and set(weights)=={d["id"] for d in reqs},
+             "one explicit comparable utility weight required per requisition")
+        for weight in weights.values():
+            num(weight,"procurement utility per unit",positive=True)
+    else:
+        need("procurement_weights" not in controls,"procurement utility weights require exact integer optimizer")
     demands_by_id = {}
     for d in reqs:
         _actual(d["source"], opening)
@@ -368,8 +379,25 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
 
 
 def plan_procurement(materials_request, demands, supplier_offers, *, controls, existing_orders=()):
-    """Prepare deterministic procurement from current evidence, never place orders."""
+    """Prepare procurement proposals, never place orders.
+
+    The explicit exact strategy uses the same joint allocation solver with
+    no manufacturing demands. It requires caller-comparable positive utility
+    weights and the pinned optimizer. The established priority/deadline
+    greedy policy remains available (and is the dependency-free default).
+    """
     with localcontext(Context(prec=64)):
+        if controls.get("allocation_strategy") == "exact_integer_optimizer":
+            from .economy_optimizer import plan_joint_period
+            selected = plan_joint_period(materials_request,[],[],demands,supplier_offers,
+                        controls=controls,procurement_weights=controls.get("procurement_weights"),
+                        existing_orders=existing_orders)
+            plan = dict(selected["procurement"])
+            del plan["result_hash"]
+            plan.update(allocation_strategy="exact_integer_optimizer",
+                        allocation_objective=selected["objective"],
+                        allocation_solver=selected["solver"])
+            return _hash_body(plan)
         return _plan(materials_request, demands, supplier_offers, controls, existing_orders)
 
 

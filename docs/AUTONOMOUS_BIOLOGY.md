@@ -9,7 +9,7 @@ The historical explicit-event entry point `biology.run_biology` is unchanged.
 
 ```sh
 PYTHONPATH=src python -m baen_economy.biology_simulation \
-    fixtures/biology/autonomous-synthetic.json --output biology-preview.json
+    fixtures/biology/autonomous-v2-synthetic.json --output biology-preview.json
 PYTHONPATH=src:tests python -m unittest test_biology_simulation -v
 ```
 
@@ -20,7 +20,16 @@ chain, complete dice/rate rounding receipts, and no write authorization.
 
 ## Request contract
 
-Schema: `tnp.economy.biology-simulation-request/1`; mode must be `preview`.
+Current forecast schema: `tnp.economy.biology-simulation-request/2`; mode
+must be `preview`. The algorithm and generated identities use the explicit
+`biology-v2` domain, with versioned result and period hash receipts. Literal
+`/1` requests are retained only to reproduce prior preview receipts for
+historical audit; they contain the pre-fix fragmentation and whole-cohort
+partial-collection semantics. The current GM workflow requires `/2` before
+new attempts. Do not upgrade an old forecast to an actual opening just by
+changing its schema; recover the actual census and per-head recovery states
+from their authority sources. Individual collection records that cannot be
+reconciled must remain unresolved rather than be guessed.
 Every amount is exact decimal text, not JSON floating-point. Every headcount is
 an integer; null is not zero. The synthetic fixture is a complete runnable
 request, not a species template to adopt without evidence.
@@ -92,7 +101,18 @@ Prospective holds do not authorize any actual release of a campaign facility.
    the whole owner/site/species census, not independently per cohort.
    Renewable and terminal quotas are per site/action/period, not per group.
    No collection while held or while any required floor is below target.
-8. Independently reconcile population, site/sex/reserved adult totals,
+8. Compact unnamed, same-state cohort-mode groups after a period (and
+   normalize comparable opening groups before the first period). Match
+   source, owner, site, species, lineage, stage, sex, stage-entry age,
+   active recovery clocks and all other biological state; never merge named
+   individuals, individually tracked species, chronic conditions, genotypes
+   or individual pedigree. Reserved and free headcounts are aggregated but
+   remain distinct care/harvest categories; pregnancy identities follow the
+   merged living mother, with conception-time mother/sire references retained.
+   Exact component counts, reserves, parents and provenance are recorded in
+   `cohort_merge` / `pregnancy_merge` receipts. Pregnancy compaction also
+   preserves source, sire, due and conception dates, and reservation category.
+9. Independently reconcile population, site/sex/reserved adult totals,
    pregnancy counts and every material lot. If checks fail, no result is
    returned. Reconcile each period's event stream with the materials preview
    before GM use.
@@ -103,6 +123,9 @@ stable 256-bit uniform hash falls below the fractional remainder. This is
 bounded and exact, not a claim to be independent per-animal binomial sampling.
 The hash coordinate includes scope, period, cohort, event type and relevant
 segment, so extending the horizon does not reroll completed prior periods.
+Cohort identifiers and stochastic coordinates are versioned; genuinely
+different identified inputs may yield different deterministic samples.
+The `/2` model does not claim to reproduce old random outputs.
 Every calculation records coordinate, population, supplied rate, expected
 count, hash draw and rounded count. The existing business/research 3d6
 mechanics remain separate; biological rates must not be construed as a
@@ -110,7 +133,7 @@ research success roll or campaign-approved species specification.
 
 ## Material/GM integration
 
-The output uses schema `tnp.economy.biology-simulation-result/1`. Each period
+The current output uses schema `tnp.economy.biology-simulation-result/2`. Each period and the result declare `simulation_algorithm: biology-v2`. Each period
 includes `groups`, `pregnancies`, opening/closing population and all birth,
 mortality and terminal harvest headcounts, `feed` segment summaries and
 `feed_totals` by owner/site/family/unit (required, consumed, shortage),
@@ -164,15 +187,16 @@ campaign.
 
 ## Extended husbandry, optional rules
 
-All refinements are opt-in, source-bound, and compatible with the original
-request/result schemas. The original synthetic example retains exactly the
-same serialized output and hash as before these additions.
+All optional biological rule refinements remain source-bound. The original
+`/1` synthetic examples retain exactly the same serialized results and
+hashes for explicit historical reproduction, while `/2` examples use the
+current corrected mechanics and new RNG and receipt domains.
 
 Run the extended example and black-box acceptance suite:
 
 ```sh
 PYTHONPATH=src python -m baen_economy.biology_simulation \
-    fixtures/biology/autonomous-refined-synthetic.json --output refined-preview.json
+    fixtures/biology/autonomous-refined-synthetic.json --legacy-reproduce --output refined-preview.json
 PYTHONPATH=src:tests python -m unittest test_biology_simulation test_biology_refinements -v
 ```
 
@@ -294,8 +318,16 @@ collection to the next eligible one). Opening adult groups then require
 an explicit `last_collections` map of action IDs to last collection
 periods, with an empty map meaning there is no known previous collection
 requiring recovery. Newly matured adults begin with no collection history.
-For a cohort, partial collection conservatively rests the entire group;
-individual tracking gives per-head recovery. Separate actions have
+In `/2`, partial renewable collection splits exactly the eligible fully fed,
+unreserved, nonpregnant heads into a recovery cohort. Other heads retain
+their previous clocks. Later actions in the same period still have their
+own independent clocks; no head is counted twice for the same action.
+Expired clocks are removed from the compaction key only when the next
+collection period is eligible; `collection_recovery_completed` receipts
+retain the old values. A `collection_split` receipt ties the source group,
+new recovery cohort, actual count, action and material recovery record.
+The original `/1` conservative whole-cohort cooldown is only available
+for explicitly versioned historical reproduction. Separate actions have
 separate clocks. No cooldown is permitted for terminal recovery. A harvest
 output may also provide `adult_age_yields`, dated/sourced bands
 `{min_adult_periods, per_head, source}`; the highest applicable threshold
@@ -449,3 +481,20 @@ previous result hashes.
 - Feed/harvest operating labor and procurement prices are not guessed from
   biology. The materials and procurement modules account for explicit expenses.
 - No Notion, cloud, source connector, financial posting or campaign-clock calls.
+
+## Review regression coverage (E8, E9, E12)
+
+The new tests exercise 120 source-bounded synthetic periods from two
+unnamed animals, exact cohort/reserve/pregnancy conservation, stable
+prefix receipts, and a grouped 18-head versus six 3-head partial
+harvest with a per-period cap of 3 and recovery interval 3. Both
+representations collect 3 each period without taking pregnant, reserved
+or underfed heads. Different active recovery states and sourced
+phenotypes must not be conflated, and the named-individual tracking cap
+remains intentional. More complex genuinely distinct states may still
+hit the explicit workload limit, which is a failed preview rather than
+an inferred simplification. The acute disease test checks infection
+against the survivors of preceding ordinary mortality.
+
+No new model output is a campaign census, dice reroll, actual material
+receipt, or posting authorization.

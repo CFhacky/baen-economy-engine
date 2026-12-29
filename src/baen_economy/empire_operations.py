@@ -343,6 +343,61 @@ def _d20_band(value: int) -> str:
     return "opportunity"
 
 
+def _sector_conditions(values):
+    """Explicit preview declarations; omitted sectors receive no assumed bonus."""
+    if values is None:return {}
+    if type(values) is not dict or not set(values)<=set(ACTIVE_SECTORS):
+        raise EmpireBusinessError("sector_conditions must use registered sectors")
+    result={}
+    for sector,row in values.items():
+        if (type(row) is not dict or set(row)!={"monopoly","competent_managers","authority"}
+            or type(row["monopoly"]) is not bool or type(row["competent_managers"]) is not int
+            or not 0<=row["competent_managers"]<=10000 or not isinstance(row["authority"],str)
+            or not row["authority"].strip() or len(row["authority"])>200):
+            raise EmpireBusinessError("sector conditions require explicit monopoly, manager count and authority")
+        result[sector]=dict(row)
+    return result
+
+
+def _sector_events(admitted, sector_results, *, seed, snapshot_hash, month_label):
+    """One affected entity within a sector; no duplicate roll on the sector."""
+    effects={"critical_success":"opportunity","failure_by_5_plus":"complication","critical_failure":"crisis"}
+    results=[]
+    for sector_row in sector_results:
+        sector=sector_row["sector"];trigger=sector_row["roll"]["outcome"]
+        if trigger not in effects:continue
+        eligible=sorted((r for r in admitted if r["sector"]==sector),key=lambda r:r["source_record_id"])
+        if not eligible:continue
+        selected=None if len(eligible)==1 else _die(sides=len(eligible),seed=seed,
+            coordinate=("empire-business-turn",snapshot_hash,month_label,sector,"sector-entity-v2"))
+        row=eligible[0 if selected is None else selected-1]
+        results.append({
+            "phase":"sector","trigger":trigger,"sector":sector,"entity":row["entity"],
+            "source_record_id":row["source_record_id"],"neglect_status":row.get("neglect_status"),
+            "selection_die":selected,"eligible_entities":len(eligible),"raw_d20":None,"adjusted_d20":None,
+            "raw_outcome":effects[trigger],"final_outcome":effects[trigger],
+            "neglect_effect":"Sector outcome; separate from base and neglect d20 checks.",
+        })
+    return results
+
+
+def _neglect_complications(admitted, *, seed, snapshot_hash, month_label):
+    results=[]
+    for row in sorted(admitted,key=lambda r:r["source_record_id"]):
+        neglect=row.get("neglect_status")
+        if neglect not in {"Neglected","Critical"}:continue
+        sid=str(row["source_record_id"])
+        raw=_die(sides=20,seed=seed,coordinate=("empire-business-turn",snapshot_hash,month_label,sid,"neglect-d20-v2"))
+        adjusted=max(1,raw-4) if neglect=="Neglected" else raw
+        final=_d20_band(adjusted) if neglect=="Neglected" else ("crisis" if raw<=3 else "complication")
+        results.append(dict(phase="neglect",source_record_id=sid,entity=row["entity"],sector=row["sector"],
+            neglect_status=neglect,raw_d20=raw,adjusted_d20=adjusted,raw_outcome=_d20_band(raw),
+            final_outcome=final,neglect_effect=("Neglected: independent d20 at -4." if neglect=="Neglected"
+                            else "Critical: automatic independent complication; raw 1-3 is crisis.")))
+    return results
+
+
+
 def _entity_complications(
     admitted: Sequence[Mapping[str, Any]],
     *,
@@ -370,16 +425,9 @@ def _entity_complications(
         adjusted: int | None = raw
         final: str | None
         effect: str
-        if neglect == "Neglected":
-            adjusted = max(1, raw - 4)
-            final = _d20_band(adjusted)
-            effect = "Neglected: d20 shifted -4 toward crisis per empire-operations-engine."
-        elif neglect == "Critical":
-            final = "crisis" if raw <= 3 else "complication"
-            effect = "Critical: automatic complication; raw 1-3 remains crisis."
-        elif neglect in {"Current", "Aging", "Delegated", "N/A"}:
+        if neglect in {"Current", "Aging", "Delegated", "N/A", "Neglected", "Critical"}:
             final = _d20_band(raw)
-            effect = "No neglect penalty applies to the source status."
+            effect = "Base entity check; separate additional neglect phase applies where sourced."
         elif neglect is None or not str(neglect).strip():
             adjusted = None
             final = None
@@ -390,6 +438,7 @@ def _entity_complications(
             effect = f"Unsupported Neglect Status {neglect!r}; final severity is unresolved."
         results.append(
             {
+                "phase": "base",
                 "source_record_id": sid,
                 "entity": row["entity"],
                 "sector": row["sector"],
@@ -435,6 +484,7 @@ def run_empire_business_turn(
     month_label: str = "Day 7 Hammer 1495 DR — monthly preview",
     market_condition: str = "unknown",
     vara_active: bool = False,
+    sector_conditions: Mapping[str, Any] | None = None,
     registry_path: Path = DEFAULT_REGISTRY,
     admission_path: Path = DEFAULT_ADMISSION,
     mechanics_path: Path = DEFAULT_MECHANICS,
@@ -446,6 +496,7 @@ def run_empire_business_turn(
     if type(vara_active) is not bool:
         raise EmpireBusinessError("vara_active must be boolean")
 
+    declared_conditions=_sector_conditions(sector_conditions)
     export = load_registry_export(registry_path)
     admission = _load_object(admission_path, "Hammer-1495 Registry admission")
     mechanics = _load_object(mechanics_path, "business mechanics authority")
@@ -489,6 +540,13 @@ def run_empire_business_turn(
                     "authority": "USER-RULED for this preview; modifier from hybrid-business-ops",
                 }
             )
+        declared=declared_conditions.get(sector)
+        if declared:
+            if declared["monopoly"]:
+                modifiers.append(dict(label="monopoly position",value=2,authority=declared["authority"]))
+            if declared["competent_managers"]:
+                modifiers.append(dict(label="competent managers (maximum +3)",value=min(3,declared["competent_managers"]),
+                                      authority=declared["authority"]))
         target = 15 + sum(int(item["value"]) for item in modifiers)
         roll = _roll_3d6(
             seed=seed,
@@ -570,6 +628,7 @@ def run_empire_business_turn(
     proposed_net_low = total_proposed_revenue - proposed_expense_high
     proposed_net_high = total_proposed_revenue - proposed_expense_low
 
+    sector_events=_sector_events(admitted,sector_results,seed=seed,snapshot_hash=export.snapshot_hash,month_label=month_label)
     complications = _entity_complications(
         admitted,
         seed=seed,
@@ -577,6 +636,8 @@ def run_empire_business_turn(
         month_label=month_label,
     )
 
+    neglect_complications=_neglect_complications(admitted,seed=seed,snapshot_hash=export.snapshot_hash,month_label=month_label)
+    all_events=[*sector_events,*complications,*neglect_complications]
     briefing: dict[str, list[dict[str, Any]]] = {
         "URGENT": [],
         "DEVELOPING": [],
@@ -593,11 +654,12 @@ def run_empire_business_turn(
                 "delta_gp": row["delta_gp"],
             }
         )
-    for row in complications:
+    for row in all_events:
         severity = _severity_for_entity(row["final_outcome"])
         briefing[severity].append(
             {
                 "kind": "entity",
+                "phase": row["phase"],
                 "subject": row["entity"],
                 "outcome": row["final_outcome"] or row["raw_outcome"],
                 "neglect_status": row["neglect_status"],
@@ -619,7 +681,7 @@ def run_empire_business_turn(
             "roll": expense_roll,
             "expense_factor": str(expense_factor),
         },
-        complications=complications,
+        complications=all_events,
     )
     known_state = physical.setdefault("known_state", {})
     known_state["labor"] = {
@@ -640,6 +702,8 @@ def run_empire_business_turn(
 
     result: dict[str, Any] = {
         "schema": SCHEMA,
+        "mechanics_revision": "empire-business-phase/2",
+        "sector_conditions": declared_conditions,
         "mode": "SOURCE_GROUNDED_PREVIEW",
         "canonical": False,
         "campaign_time_advanced": False,
@@ -683,6 +747,8 @@ def run_empire_business_turn(
             str(proposed_net_high.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)),
         ],
         "entity_complications": complications,
+        "sector_events": sector_events,
+        "neglect_complications": neglect_complications,
         "vara_briefing": briefing,
         "unresolved": unresolved,
         "physical_subsystems": physical,
@@ -756,6 +822,14 @@ def render_empire_business_report(payload: Mapping[str, Any]) -> str:
             f"- **{row['entity']}** — d20 {row['raw_d20']}; neglect "
             f"{row['neglect_status'] or 'UNKNOWN'} → **{final}**."
         )
+    if payload.get("sector_events"):
+        lines.extend(["","## Sector-linked events",""])
+        for row in payload["sector_events"]:
+            lines.append(f"- **{row['entity']}** ({row['sector']}) — {row['trigger']} → {row['final_outcome']}.")
+    if payload.get("neglect_complications"):
+        lines.extend(["","## Additional neglect checks",""])
+        for row in payload["neglect_complications"]:
+            lines.append(f"- **{row['entity']}** — independent d20 {row['raw_d20']}, adjusted {row['adjusted_d20']} → {row['final_outcome']}.")
     lines.extend(["", "## Vara briefing", ""])
     for band in ("URGENT", "DEVELOPING", "POSITIVE", "UNRESOLVED", "BACKGROUND"):
         lines.append(f"### {band}")

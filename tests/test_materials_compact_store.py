@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
@@ -164,7 +165,7 @@ class CompactStoreAcceptance(unittest.TestCase):
             with self.subTest(table=table):
                 path=Path(self.tmp.name)/(table+".sqlite")
                 out=store.initialize(path,request(month(1)))
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db, db:
                     trigger=db.execute("SELECT sql FROM sqlite_master WHERE name=?",
                                        (trigger_name,)).fetchone()[0]
                     db.execute("DROP TRIGGER "+trigger_name)
@@ -238,7 +239,7 @@ class CompactStoreAcceptance(unittest.TestCase):
 
     def test_history_tampering_rejected_on_fast_append_without_replay(self):
         out=store.initialize(self.path,request(month(1),month(2)))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             with self.assertRaises(sqlite3.DatabaseError):
                 db.execute("UPDATE periods SET rolls_hash=? WHERE seq=1",("0"*64,))
             trigger=db.execute("SELECT sql FROM sqlite_master WHERE name='periods_no_update'").fetchone()[0]
@@ -255,7 +256,7 @@ class CompactStoreAcceptance(unittest.TestCase):
 
     def test_internally_rehashed_forged_checkpoint_detected_by_external_anchor_and_audit(self):
         out=store.initialize(self.path,request(month(1)))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             trigger=db.execute("SELECT sql FROM sqlite_master WHERE name='checkpoint_move_forward'").fetchone()[0]
             db.execute("DROP TRIGGER checkpoint_move_forward")
             state=json.loads(db.execute("SELECT state_json FROM checkpoint").fetchone()[0])
@@ -316,7 +317,7 @@ class CompactStoreAcceptance(unittest.TestCase):
         out=store.initialize(self.path,request(month(1)))
         with self.assertRaisesRegex(ValueError,"replace"):
             store.initialize(self.path,request(month(1)))
-        with sqlite3.connect(self.path) as db:db.execute("DROP TRIGGER periods_no_delete")
+        with closing(sqlite3.connect(self.path)) as db, db:db.execute("DROP TRIGGER periods_no_delete")
         with self.assertRaisesRegex(ValueError,"protections"):
             store.verify(self.path,anchor(out))
 

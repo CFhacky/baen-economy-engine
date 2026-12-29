@@ -17,10 +17,11 @@ import argparse
 import hashlib
 import json
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 import sqlite3
+import tempfile
 from typing import Any
 
 from .materials import run_materials
@@ -92,20 +93,84 @@ def _actual_schema(db: sqlite3.Connection) -> dict[tuple[str, str], str]:
 
 def _connect(path: Path, *, create: bool = False) -> sqlite3.Connection:
     # Mode rw fails if the intended private file has disappeared.
-    if create:
-        return sqlite3.connect(path, isolation_level=None)
     uri = path.resolve().as_uri() + "?mode=rw"
     try:
-        db = sqlite3.connect(uri, uri=True, isolation_level=None)
+        db = sqlite3.connect(path if create else uri, uri=not create, isolation_level=None)
         try:
-            _need(_actual_schema(db) == _schema_objects(),
-                  "materials store schema or append-only protections changed")
+            db.execute("PRAGMA synchronous=EXTRA")
+            if not create:
+                _need(_actual_schema(db) == _schema_objects(),
+                      "materials store schema or append-only protections changed")
         except BaseException:
             db.close()
             raise
         return db
     except sqlite3.Error as exc:
         raise MaterialsStoreError(f"cannot open materials store: {exc}") from exc
+
+
+def _integrity(db):
+    """Physical pages, all indexes and foreign keys, not just logical hashes."""
+    try:
+        _need(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+              "SQLite integrity check failed")
+        _need(not db.execute("PRAGMA foreign_key_check").fetchall(),
+              "SQLite integrity foreign key check failed")
+    except sqlite3.Error as exc:
+        raise MaterialsStoreError("SQLite integrity check could not complete") from exc
+
+
+def _destination_available(path):
+    # A stale journal/WAL can change the contents of a newly published DB.
+    _need(not path.exists() and not path.is_symlink(), "refusing to replace an existing journal")
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar=Path(str(path)+suffix)
+        _need(not sidecar.exists() and not sidecar.is_symlink(), "destination has stale SQLite sidecar")
+
+
+def _validate_anchor_destination(path,anchor_file):
+    if anchor_file is not None:
+        target=Path(anchor_file).resolve()
+        base=Path(path).resolve()
+        _need(target not in {base,*(Path(str(base)+s) for s in ("-journal","-wal","-shm"))},
+              "anchor file must not be the journal or its sidecar")
+
+
+def _sync_directory(directory):
+    if os.name != "nt":
+        fd=os.open(directory,os.O_RDONLY|getattr(os,"O_DIRECTORY",0))
+        try:os.fsync(fd)
+        finally:os.close(fd)
+
+
+@contextmanager
+def _staged_database(path):
+    """Private sibling staging; publish complete DB atomically without replacement.
+
+    A process kill can leave a uniquely named partial stage, never a partial
+    destination. No fallback to overwriting rename on unsupported filesystems.
+    """
+    path=Path(path)
+    _destination_available(path)
+    fd,name=tempfile.mkstemp(prefix="."+path.name+".stage-",dir=path.parent)
+    os.close(fd); stage=Path(name)
+    try:
+        yield stage
+        _destination_available(path)
+        with stage.open("rb+") as stream:os.fsync(stream.fileno())
+        try:os.link(stage,path)
+        except FileExistsError as exc:
+            raise MaterialsStoreError("refusing to replace an existing journal") from exc
+        except OSError as exc:
+            raise MaterialsStoreError("atomic no-replace journal publication unavailable") from exc
+        _sync_directory(path.parent)
+    finally:
+        # Only our stage, never the destination or an unrelated sidecar.
+        stage.unlink(missing_ok=True)
+        for suffix in ("-journal","-wal","-shm"):
+            Path(str(stage)+suffix).unlink(missing_ok=True)
+        _sync_directory(path.parent)
+
 
 
 def _opening(request: dict[str, Any]) -> dict[str, Any]:
@@ -117,6 +182,7 @@ def _close(result: dict[str, Any]) -> str:
 
 
 def _digest(serialized: str) -> str:
+    _need(type(serialized) is str, "stored input or result must be JSON text")
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
@@ -303,26 +369,15 @@ def initialize(path: Path | str, request: dict[str, Any], *, anchor_file=None) -
     """Create a new journal from an explicitly supplied preview/replay opening."""
     path = Path(path)
     result = run_materials(request)   # Unfunded/unsupported opening leaves no file.
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    except FileExistsError as exc:
-        raise MaterialsStoreError("refusing to replace an existing store") from exc
-    try:
-        db = _connect(path, create=True)
-        try:
-            db.executescript(SCHEMA)
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT INTO metadata VALUES(1,1,'materials_preview_replay',?)",
-                       (canonical_hash(_opening(request)),))
-            _insert(db,1,None,request,result)
-            _stage_v1_anchor(anchor_file, result)
-            db.execute("COMMIT")
-        finally:
-            db.close()
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    _validate_anchor_destination(path,anchor_file)
+    with _staged_database(path) as staged, closing(_connect(staged,create=True)) as db:
+        db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT INTO metadata VALUES(1,1,'materials_preview_replay',?)",
+                   (canonical_hash(_opening(request)),))
+        _insert(db,1,None,request,result)
+        _stage_v1_anchor(anchor_file, result)
+        db.execute("COMMIT")
     return result
 
 
@@ -337,6 +392,7 @@ def verify(path: Path | str, expected_close: str | None = None, *,
     db = _connect(Path(path))
     try:
         db.execute("BEGIN")
+        _integrity(db)
         _, result, _, _ = _verify(db, expected_close=expected_close,
                                  expected_result_hash=expected_result_hash)
         return result
@@ -376,6 +432,7 @@ def recover(path: Path | str, expected_close: str, periods: list[dict], *,
           "recover requires both prior close and result hash")
     with closing(_connect(Path(path))) as db:
         db.execute("BEGIN")
+        _integrity(db)
         head_request, result, seq, _ = _verify(db)
         _need(seq > 1, "no appended version to recover")
         prior = db.execute("SELECT close_hash,result_hash,request_json FROM versions WHERE seq=?",
@@ -392,6 +449,7 @@ def recover_init(path: Path | str, request: dict) -> dict:
     """Recover lost initialization output from the independently retained request."""
     with closing(_connect(Path(path))) as db:
         db.execute("BEGIN")
+        _integrity(db)
         head_request, result, seq, _ = _verify(db)
         _need(seq == 1 and canonical_dumps(head_request) == canonical_dumps(request),
               "committed journal does not equal intended opening request")

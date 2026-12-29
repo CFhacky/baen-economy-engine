@@ -6,6 +6,7 @@ import json
 from decimal import Decimal
 import os
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -98,7 +99,7 @@ class MaterialContinuationAcceptance(unittest.TestCase):
 
     def test_tampered_result_or_missing_append_only_guard_refused(self):
         initialize(self.path,request(month(1)))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             with self.assertRaises(sqlite3.DatabaseError):
                 db.execute("UPDATE versions SET result_hash=?",("0"*64,))
             row,=db.execute("SELECT seq,parent_close,close_hash,request_json,request_hash,result_json,result_hash FROM versions").fetchall()
@@ -112,7 +113,7 @@ class MaterialContinuationAcceptance(unittest.TestCase):
             db.execute(trigger)  # Restoring the guard does not repair changed data.
         with self.assertRaisesRegex(MaterialsStoreError,"hash"):
             verify(self.path)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP TRIGGER versions_no_delete")
         with self.assertRaisesRegex(MaterialsStoreError,"protections"):
             verify(self.path)
@@ -144,7 +145,7 @@ class MaterialContinuationAcceptance(unittest.TestCase):
                             replay=False,cohorts=[census(replay=False)]))
         second = append(self.path,first["periods"][-1]["state_hash"],[month(2,replay=False)])
         current_close = second["periods"][-1]["state_hash"]
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             trigger,=db.execute("SELECT sql FROM sqlite_master WHERE name='versions_no_update'").fetchone()
             previous_json,=db.execute("SELECT result_json FROM versions WHERE seq=1").fetchone()
             forged=json.loads(previous_json)
@@ -158,7 +159,7 @@ class MaterialContinuationAcceptance(unittest.TestCase):
             verify(self.path,current_close)
         with self.assertRaisesRegex(MaterialsStoreError,"does not reproduce"):
             append(self.path,current_close,[month(3,replay=False)])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             count,=db.execute("SELECT COUNT(*) FROM versions").fetchone()
             self.assertEqual(count,2)
 
@@ -173,7 +174,7 @@ class MaterialContinuationAcceptance(unittest.TestCase):
         initial["periods"][0]["forged_note"] = "unapproved historical amendment"
         forged = run_materials(initial)
         self.assertEqual(forged["periods"][0]["state_hash"],first["periods"][0]["state_hash"])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             trigger,=db.execute("SELECT sql FROM sqlite_master WHERE name='versions_no_update'").fetchone()
             db.execute("DROP TRIGGER versions_no_update")
             db.execute("UPDATE versions SET request_json=?,request_hash=?,result_json=?,result_hash=? WHERE seq=1",
@@ -194,7 +195,7 @@ class MaterialContinuationAcceptance(unittest.TestCase):
         forged=run_materials(initial)
         self.assertEqual(forged["periods"][-1]["state_hash"],close)
         self.assertNotEqual(forged["result_hash"],first["result_hash"])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             trigger,=db.execute("SELECT sql FROM sqlite_master WHERE name='versions_no_update'").fetchone()
             db.execute("DROP TRIGGER versions_no_update")
             db.execute("UPDATE versions SET request_json=?,request_hash=?,result_json=?,result_hash=? WHERE seq=1",

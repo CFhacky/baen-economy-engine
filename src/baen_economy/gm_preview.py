@@ -88,7 +88,21 @@ def _source_tree(node, allowed, opening, *, require_actual=False):
             _source_tree(value, allowed, opening, require_actual=require_actual)
 
 
-def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
+def _research_accounts(final, accounts, mapping):
+    need(type(final) is dict and set(final)==set(accounts) and
+         all(type(v) is int and 0<=v<=MAX_GM for v in final.values()), "invalid research checkpoint accounts")
+    need(all(final[mapping[k]]==accounts[mapping[k]] for k in ("operating","restricted","audit_hold","advance")),
+         "research checkpoint changed commercial accounts")
+
+
+def _research_cash(cash,mapping,accounts):
+    c=dict(cash)
+    c["research"]=str(Decimal(accounts[mapping["research"]]+accounts[mapping["commitment"]])/100)
+    c["committed"]=str(Decimal(accounts[mapping["commitment"]])/100)
+    return c
+
+
+def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, before_open=None):
     _fields(packet, {"schema","materials","account_map","inventory_map","period_ends",
                      "source_receipts","approval","audit"},
             {"biology","procurement","production","joint","research_timeline"})
@@ -96,6 +110,8 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
     need(("research_timeline" not in packet and after_close is None) or
          (packet.get("research_timeline") is True and callable(after_close)),
          "research timeline requires the trusted GM checkpoint driver")
+    need(before_open is None or callable(before_open),
+         "opening research requires a trusted GM checkpoint driver")
     need("joint" not in packet or not ({"procurement","production"} & set(packet)),
          "joint allocation cannot run alongside separate planners")
     need(type(allowed_sources) is dict and allowed_sources and packet["source_receipts"] == allowed_sources
@@ -157,8 +173,8 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
              "nonconsecutive or reversed GM period boundary")
         _source(end["source"],allowed_sources,opening,require_actual=True)
         last=end["day"]
-        # Research belongs to the GM after the economy closes. It cannot also
-        # be deducted from the same reserve by the materials cash waterfall.
+        # Research belongs to the GM, including the opening segment. It cannot
+        # also be deducted from the same reserve by the materials cash waterfall.
         need(num(p["close"]["research_spend"])==0 and num(p["close"]["new_commitment"])==0,
              "economy and GM research accounting overlap")
     from .validation_boundary import VALIDATING
@@ -237,8 +253,27 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
                 ctrl.update(hold="0",named_profit="0")
                 need(bool(pp["candidates"]) and bool(pp["demand"]),"invalid qualified process candidate or demand list")
                 validate_production(empty,pp["candidates"],pp["demand"],_model_only=True)
+    opening_research=None
+    opening_research_cash=None
+    if before_open is not None:
+        # Only a trusted host callback receives the independently reconciled
+        # original opening. The caller's packet does not carry the callback.
+        # This occurs before any commercial stochastic operation; static
+        # preflight checks above run before the first opening-research die.
+        view={"period":opening,"day":gm_opening["clock"],"first_commercial_day":ends[0]["day"],
+              "accounts":dict(oa),"inventory":dict(oi)}
+        final=before_open(deepcopy(view))
+        _research_accounts(final,oa,m)
+        need(final[m["research"]]<=oa[m["research"]] and
+             final[m["research"]]+final[m["commitment"]]<=oa[m["research"]]+oa[m["commitment"]],
+             "opening research created or released funds")
+        opening_research={**view,"post_research_accounts":dict(final)}
+        opening_research_cash=_research_cash(r["cash"],m,final)
     # Agent-produced subplans are recomputed below, never trusted as alleged
     # receipts. Procurement is advisory: supplier commitments are not stock.
+    # Their available opening operating cash/stock cannot be changed by the
+    # research segment. Its projected research balance reaches the actual
+    # commercial material execution as one explicit adjustment below.
     biology = procurement = production = joint = None
     feed_keys=set()
     if "biology" in packet:
@@ -353,7 +388,11 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
         mp["close"]["protected_operating"]=proposed["protected_operating"]
     checkpoints=[]
     if after_close is None:
-        result=run_materials(r)
+        if opening_research_cash is None:
+            result=run_materials(r)
+        else:
+            from .materials import _run
+            result=_run(r,_opening_research_cash=opening_research_cash)
     else:
         # A single in-memory materials run retains every lot/contract/receipt
         # and opening authority. Projected closes are not relabelled as actual.
@@ -365,16 +404,10 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
                   "inventory":_inventory(state["lots"],conv),
                   "commercial_close_hash":canonical_hash({"period":period,"state":state,"financial":financial})}
             final=after_close(deepcopy(view))
-            need(type(final) is dict and set(final)==set(accounts) and
-                 all(type(v) is int and 0<=v<=MAX_GM for v in final.values()),"invalid research checkpoint accounts")
-            need(all(final[m[k]]==accounts[m[k]] for k in ("operating","restricted","audit_hold","advance")),
-                 "research checkpoint changed commercial accounts")
+            _research_accounts(final,accounts,m)
             checkpoints.append({**view,"post_research_accounts":dict(final)})
-            c=dict(state["cash"])
-            c["research"]=str(Decimal(final[m["research"]]+final[m["commitment"]])/100)
-            c["committed"]=str(Decimal(final[m["commitment"]])/100)
-            return c
-        result=_run(r,after_close=checkpoint)
+            return _research_cash(state["cash"],m,final)
+        result=_run(r,after_close=checkpoint,_opening_research_cash=opening_research_cash)
     if biology is not None:
         # Autonomous population trajectories are computed from their own finite
         # feed and treatment stream. Other receipts/consumption/reservations
@@ -411,6 +444,8 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
             "biology_adjudication_required":bool(biology and any(p.get("requires_adjudication") for p in biology["periods"])),
             "cash_delta_minor":sum(ca.values())-sum(oa.values()),
             "canonical":False,"campaign_time_advanced":False,"postable":False,"writes":0}
+    if opening_research is not None:
+        report["opening_research"]=opening_research
     if joint is not None:
         report["joint"]=joint
     if after_close is not None:
@@ -421,13 +456,13 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
     return report
 
 
-def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None, after_preview=None):
+def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None, after_preview=None, before_open=None):
     """Validate the opening, input-only checks, and dice-free execution prefix.
 
     No private seed is generated or accepted. The constant placeholder is
     never sampled: every stochastic primitive stops at the context-local
     barrier before calculating a face or draw. No projection is returned.
-    Trusted callbacks (chronological close or fully deterministic final
+    Trusted callbacks (opening research, chronological close or fully deterministic final
     projection) must also be dice-free; no projection is returned to a caller.
     Returns True if the entire projection was deterministic, False if an
     actual stochastic outcome is required. Input errors propagate unchanged.
@@ -437,7 +472,7 @@ def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None
     try:
         with localcontext(Context(prec=64)):
             try:
-                result=_evaluate(packet,allowed_sources,"0"*64,gm_opening,after_close)
+                result=_evaluate(packet,allowed_sources,"0"*64,gm_opening,after_close,before_open)
                 if after_preview is not None:
                     need(callable(after_preview),"trusted deterministic preview callback required")
                     after_preview(result)
@@ -448,13 +483,17 @@ def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None
         VALIDATING.reset(token)
 
 
-def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening):
-    """Return a projection for an authorized GM research phase, never canon."""
+def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening, before_open=None):
+    """Return a projection for an authorized GM research phase, never canon.
+
+    An optional trusted host opening callback can consume opening research
+    funds before the first commercial close, never prospective profits.
+    """
     with localcontext(Context(prec=64)):
-        return _evaluate(packet,allowed_sources,seed,gm_opening)
+        return _evaluate(packet,allowed_sources,seed,gm_opening,before_open=before_open)
 
 
-def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_close):
+def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_close, before_open=None):
     """Run explicitly opted-in chronological research using a trusted host hook.
 
     Only plain checkpoint views cross the seam. The hook returns minor-unit
@@ -462,7 +501,7 @@ def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_clo
     non-posting output is not a stand-alone materials-store replay request.
     """
     with localcontext(Context(prec=64)):
-        return _evaluate(packet,allowed_sources,seed,gm_opening,after_close)
+        return _evaluate(packet,allowed_sources,seed,gm_opening,after_close,before_open)
 
 
 def evaluate_gm_industrial_advisory(packet, scenario, *, allowed_sources, seed, gm_opening, forecast_approval):
