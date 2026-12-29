@@ -318,6 +318,8 @@ def classify_3d6(*, total: int, effective_target: int) -> str:
 def _die(*, sides: int, seed: str | None, coordinate: tuple[str, ...]) -> int:
     if type(sides) is not int or sides < 2:
         raise ValueError("die must have at least two sides")
+    from .validation_boundary import require_execution
+    require_execution()
     if seed is None:
         return secrets.randbelow(sides) + 1
     # Rejection sampling avoids modulo bias and is stable across Python versions.

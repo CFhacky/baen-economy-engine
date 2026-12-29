@@ -49,6 +49,16 @@ def _checker(journal_text):
     return v
 
 
+def validate_audit_identity(audit_date, currency):
+    try:
+        day=date.fromisoformat(audit_date)
+    except (TypeError,ValueError) as exc:
+        raise MaterialsError("explicit ISO audit date required") from exc
+    need(audit_date==day.isoformat(),"audit date requires YYYY-MM-DD")
+    need(isinstance(currency,str) and re.fullmatch(r"[A-Z][A-Z0-9]{1,11}",currency),"invalid explicit audit currency")
+    return day
+
+
 def validate_contract_journal(period: dict, *, audit_date: str, currency: str) -> dict:
     """Independently check contract journal double-entry syntax and arithmetic.
 
@@ -58,12 +68,7 @@ def validate_contract_journal(period: dict, *, audit_date: str, currency: str) -
     float conversion, sign coercion, or omitted-posting inference. This is not
     proof of commercial/GM authorization, completeness or account opening values.
     """
-    try:
-        day=date.fromisoformat(audit_date)
-    except (TypeError,ValueError) as exc:
-        raise MaterialsError("explicit ISO audit date required") from exc
-    need(audit_date==day.isoformat(),"audit date requires YYYY-MM-DD")
-    need(isinstance(currency,str) and re.fullmatch(r"[A-Z][A-Z0-9]{1,11}",currency),"invalid explicit audit currency")
+    day=validate_audit_identity(audit_date,currency)
     need(type(period.get("period")) is int and isinstance(period.get("state"),dict),"invalid materials result period")
     journal=period["state"].get("contract_journal")
     need(type(journal) is list and len(journal)<=10000,"explicit period contract_journal list required")

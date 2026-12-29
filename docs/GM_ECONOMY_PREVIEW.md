@@ -141,3 +141,18 @@ GM packet; see [market planning](MARKET_PLANNING.md). The ordinary GM preview
 continues to protect all biological diet and optional treatment supplies against
 overlapping material consumption/reservation. General expiry is only a separate
 quality-review diagnostic at this revision.
+
+### Dice-free validation (GM receipt G14)
+
+Trusted hosts call `validate_gm_preview(packet, allowed_sources=..., gm_opening=...)`
+before reserving a private attempt. This public preflight accepts no seed,
+validates independent inputs across the supplied periods, and follows the same
+deterministic evaluation path until a genuine dice boundary. A validation
+error propagates with its real reason; the boolean return indicates whether
+the deterministic path completed (true) or reached a dice boundary (false).
+It neither samples dice nor publishes a projection. Optional trusted
+`after_close` and `after_preview` callbacks may validate the GM's own
+deterministic continuation. They must be side-effect-free. Conditions whose
+truth depends on a stochastic outcome are checked only in the separately
+reserved execution; a successful preflight is not a guarantee of execution
+success or an approval.

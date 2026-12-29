@@ -71,7 +71,7 @@ def _check_plan(plan):
          "invalid or drifted procurement plan")
 
 
-def _plan(request, demands, supplier_offers, controls, existing_orders, *, _model_only=False, _allocation=None):
+def _plan(request, demands, supplier_offers, controls, existing_orders, *, _model_only=False, _allocation=None, _validate_only=False):
     need(request.get("schema") == SCHEMA and request.get("mode") == "preview",
          "procurement requires a materials preview request")
     opening = integer(request["opening_period"], "opening period")
@@ -183,13 +183,6 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
         usable = approved and expiry >= period and capacity >= minimum
         roll = None
         price = base
-        if usable and prices:
-            coord = ("procurement-v1", request["scope"], str(period), supplier, supply_id)
-            faces = [_die(sides=6, seed=request["seed"], coordinate=(*coord, str(i))) for i in range(3)]
-            outcome = classify_3d6(total=sum(faces), effective_target=skill)
-            price = prices.get(outcome, base)
-            roll = {"dice":faces,"total":sum(faces),"effective_target":skill,
-                    "outcome":outcome,"target_source":control_source}
         money(str(base*unit), "quoted price per increment")
         for p in prices.values(): money(str(p*unit), "negotiated price per increment")
         quote_states.append({"raw":o,"product":product,"supplier":supplier,"available":capacity,
@@ -197,6 +190,20 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
                              "arrival":arrival,"roll":roll,"reason":
                              ("approval_required" if not approved else "expired" if expiry < period
                               else "below_minimum_supply" if capacity < minimum else None)})
+    # All quote inputs (including later quotes) are validated before the
+    # first negotiation die. In validation-only mode price is intentionally
+    # not selected; this model is never used for allocation or reporting.
+    if _validate_only:
+        return dict(reqs=reqs, old_by_demand=old_by_demand, existing_total=existing_total)
+    for row in quote_states:
+        o=row["raw"]; prices={k:money(v,"negotiated price") for k,v in o.get("concession_prices",{}).items()}
+        if row["usable"] and prices:
+            coord=("procurement-v1",request["scope"],str(period),row["supplier"],o["supply_id"])
+            faces=[_die(sides=6,seed=request["seed"],coordinate=(*coord,str(i))) for i in range(3)]
+            outcome=classify_3d6(total=sum(faces),effective_target=skill)
+            row["price"]=prices.get(outcome,row["price"])
+            row["roll"]={"dice":faces,"total":sum(faces),"effective_target":skill,
+                         "outcome":outcome,"target_source":control_source}
     # Reuse the same vetted source rows and negotiation outcomes for the joint
     # optimizer. Internal-only handoff; the final plan is still reconciled via
     # this allocator, and independently against materials.

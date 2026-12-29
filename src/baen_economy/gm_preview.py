@@ -104,6 +104,8 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
     need(label(packet["approval"]) in gm_opening["authorizations"],
          "separate economy preview authorization required")
     r = deepcopy(packet["materials"])
+    need(type(r) is dict, "materials packet must be an object")
+    need(type(r.get("cash")) is dict, "materials cash must be an object")
     need(r.get("mode") == "preview" and r.get("seed") is None,
          "GM supplies the private preview seed, not the request")
     need(isinstance(seed,str) and len(seed)==64 and re.fullmatch("[a-f0-9]{64}",seed),
@@ -159,6 +161,82 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
         # be deducted from the same reserve by the materials cash waterfall.
         need(num(p["close"]["research_spend"])==0 and num(p["close"]["new_commitment"])==0,
              "economy and GM research accounting overlap")
+    from .validation_boundary import VALIDATING
+    if VALIDATING.get():
+        from .gm_packet_validation import validate_materials_inputs
+        from .contract_journal_validator import validate_audit_identity
+        validate_materials_inputs(r)
+        _fields(packet["audit"],{"date","currency"})
+        validate_audit_identity(packet["audit"]["date"],packet["audit"]["currency"])
+        if "biology" in packet:
+            b=packet["biology"]
+            need(type(b) is dict and type(b.get("periods")) is list,
+                 "invalid autonomous biology packet")
+            need([p["period"] for p in b["periods"]]==[p["period"] for p in r["periods"]],
+                 "biology/materials period mismatch")
+        if "procurement" in packet:
+            _fields(packet["procurement"], {"supplier_offers","controls"},{"existing_orders","demands","demand_rules"})
+            need(("demands" in packet["procurement"]) != ("demand_rules" in packet["procurement"]),
+                 "choose explicit demand or qualified demand rules")
+            need(len(r["periods"])==1 and not r.get("recurring"),
+                 "procurement requires one explicit period and no undisclosed recurring inputs")
+        if "production" in packet:
+            _fields(packet["production"],{"candidates","demand"})
+            need(len(r["periods"])==1 and not r.get("recurring"),
+                 "integrated production optimizer requires one explicit period")
+        if "joint" in packet:
+            _fields(packet["joint"],{"production_candidates","production_demand","procurement_demands",
+                                    "supplier_offers","controls","procurement_weights"},{"existing_orders","make_or_buy"})
+            need(len(r["periods"])==1 and not r.get("recurring") and not r["periods"][0]["events"],
+                 "joint optimizer requires one empty period; no competing material operations")
+        # Validate independent subplans before any earlier biology or
+        # negotiation can reach the stochastic boundary. These models are
+        # not allocated and cannot become a projection.
+        if "procurement" in packet or "joint" in packet:
+            from .procurement import _plan as validate_procurement, derive_procurement_demands
+            pp=packet.get("procurement",packet.get("joint"))
+            empty=deepcopy(r);empty["periods"][0]["events"]=[]
+            old=pp.get("existing_orders",[])
+            if "joint" in packet:
+                demands=pp["procurement_demands"]
+            elif "demands" in pp:
+                demands=pp["demands"]
+            else:
+                demands=derive_procurement_demands(empty,pp["demand_rules"],existing_orders=old)
+            pm=validate_procurement(empty,demands,pp["supplier_offers"],pp["controls"],old,_validate_only=True)
+        if "production" in packet or "joint" in packet:
+            from .production_planner import _plan as validate_production
+            pp=packet.get("production",packet.get("joint"))
+            empty=deepcopy(r);empty["periods"][0]["events"]=[]
+            if "joint" in packet:
+                mm=validate_production(empty,pp["production_candidates"],pp["production_demand"],_model_only=True)
+                weights=pp["procurement_weights"]; alternatives=pp.get("make_or_buy",{})
+                need(type(weights) is dict and set(weights)=={d["id"] for d in pm["reqs"]},
+                     "one explicit comparable utility weight required per requisition")
+                for v in weights.values(): num(v,"procurement utility per unit",positive=True)
+                need(type(alternatives) is dict and set(alternatives)<=set(weights)
+                     and all(type(v) is str for v in alternatives.values())
+                     and set(alternatives.values())<=set(mm["orders"])
+                     and len(set(alternatives.values()))==len(alternatives),
+                     "make-or-buy mapping must pair unique confirmed procurement and production demands")
+                for d in pm["reqs"]:
+                    did=d["id"]
+                    need(did not in mm["orders"] or alternatives.get(did)==did,
+                         "ambiguous shared demand identity requires explicit make-or-buy mapping")
+                    if did in alternatives:
+                        prod,qty=mm["orders"][alternatives[did]]
+                        need(prod==d["_product"] and qty==d["_quantity"],
+                             "make-or-buy alternatives must share exact product and confirmed quantity")
+            else:
+                need(not any(e["op"]=="process" for e in r["periods"][0]["events"]),
+                     "use one manufacturing planner, not duplicate process authorities")
+                # Real planner budgets are constrained by earlier transactions;
+                # only inspect the opening candidate identities, quantities,
+                # source and model shape, not a guessed post-dice budget.
+                ctrl=empty["periods"][0]["close"];ctrl.pop("protected_operating",None)
+                ctrl.update(hold="0",named_profit="0")
+                need(bool(pp["candidates"]) and bool(pp["demand"]),"invalid qualified process candidate or demand list")
+                validate_production(empty,pp["candidates"],pp["demand"],_model_only=True)
     # Agent-produced subplans are recomputed below, never trusted as alleged
     # receipts. Procurement is advisory: supplier commitments are not stock.
     biology = procurement = production = joint = None
@@ -341,6 +419,33 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None):
     report=json_safe(report)
     report["result_hash"]=canonical_hash(report)
     return report
+
+
+def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None, after_preview=None):
+    """Validate the opening, input-only checks, and dice-free execution prefix.
+
+    No private seed is generated or accepted. The constant placeholder is
+    never sampled: every stochastic primitive stops at the context-local
+    barrier before calculating a face or draw. No projection is returned.
+    Trusted callbacks (chronological close or fully deterministic final
+    projection) must also be dice-free; no projection is returned to a caller.
+    Returns True if the entire projection was deterministic, False if an
+    actual stochastic outcome is required. Input errors propagate unchanged.
+    """
+    from .validation_boundary import VALIDATING, DiceRequired
+    token=VALIDATING.set(True)
+    try:
+        with localcontext(Context(prec=64)):
+            try:
+                result=_evaluate(packet,allowed_sources,"0"*64,gm_opening,after_close)
+                if after_preview is not None:
+                    need(callable(after_preview),"trusted deterministic preview callback required")
+                    after_preview(result)
+            except DiceRequired:
+                return False
+        return True
+    finally:
+        VALIDATING.reset(token)
 
 
 def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening):

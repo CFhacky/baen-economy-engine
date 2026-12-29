@@ -501,7 +501,7 @@ def _run(r):
     if "opening_feed_expiries" in r:
         opening_state["feed_expiries"] = feed_expiries
     parent_hash = canonical_hash(opening_state)
-    for offset, row in enumerate(periods, 1):
+    def period_inputs(offset,row,previous_holds):
         period = integer(row["period"], "period", opening+offset, opening+offset)
         period_evidence = evidence(row["source"], period, "preview")
         # Generated results can never masquerade as historical actuals, even
@@ -534,13 +534,6 @@ def _run(r):
             chronic_exposures[key][did] = exposure["source"]
             need(not rules[key[2]]["chronic"][did]["quarantine"] or key[1] in holds,
                  "chronic exposure requires a site hold")
-        opening_active = defaultdict(int)
-        for g in groups.values():
-            if "chronic_condition" in g:
-                did = g["chronic_condition"]["disease"]
-                need(not rules[g["species"]]["chronic"][did]["quarantine"] or g["site"] in holds,
-                     "active chronic condition requires continued hold")
-                opening_active[(*_location(g),did)] += 1
         treatment_limits = {}
         for plan in _list(row.get("treatment_plans",[]),"treatment plans"):
             key = tuple(label(plan[k]) for k in ("owner","site","species"))
@@ -559,6 +552,44 @@ def _run(r):
             label(release["authorization"]); label(release["independent_assay"])
             released.add(site)
         need(released==previous_holds-holds,"site hold must not disappear without authorization and independent assay")
+        return period,period_source,holds,exposures_by_site,chronic_exposures,treatment_limits
+
+    from .validation_boundary import VALIDATING
+    if VALIDATING.get():
+        # Holds, exposure/treatment declarations and explicit arrivals are
+        # input facts for every period, independent of stochastic census.
+        prior=previous_holds
+        arrival_ids=set(lots)
+        for offset,row in enumerate(periods,1):
+            period,_,prior,_,_,_=period_inputs(offset,row,prior)
+            arrived={}
+            for arrival in _list(row.get("arrivals",[]),"authorized arrivals"):
+                need(arrival["op"]=="receipt","biological supply arrival must be an explicit receipt")
+                evidence(arrival["source"],period,"preview")
+                lot=Lot.parse(arrival["lot"],period,"preview")
+                need(lot.flow=="IN" and not lot.living and lot.quantity>ZERO,"invalid feed arrival")
+                need(qualify_supply(lot),"unqualified biological supply arrival")
+                registry.validate(lot)
+                need(lot.id not in arrival_ids,"duplicate biological lot")
+                arrival_ids.add(lot.id);arrived[lot.id]=lot
+                if money(arrival["cost"],"arrival cost")>ZERO:
+                    need(arrival["payer"]==lot.owner,"feed payer and owner must match")
+            expiry_ids=set()
+            for expiry in _list(row.get("feed_expiries",[]),"arrival expiry records"):
+                lid=label(expiry["lot_id"])
+                need(lid in arrived and lid not in expiry_ids and qualify_feed(arrived[lid]),
+                     "unknown, duplicate, or ineligible feed expiry record")
+                evidence(expiry["source"],period,"preview")
+                integer(expiry["expiry_period"],"feed expiry period");expiry_ids.add(lid)
+    for offset,row in enumerate(periods,1):
+        period,period_source,holds,exposures_by_site,chronic_exposures,treatment_limits=period_inputs(offset,row,previous_holds)
+        opening_active = defaultdict(int)
+        for g in groups.values():
+            if "chronic_condition" in g:
+                did = g["chronic_condition"]["disease"]
+                need(not rules[g["species"]]["chronic"][did]["quarantine"] or g["site"] in holds,
+                     "active chronic condition requires continued hold")
+                opening_active[(*_location(g),did)] += 1
         previous_holds = holds
         opening_heads = sum(g["count"] for g in groups.values())
         opening_quantity = {lid: lot.quantity for lid, lot in lots.items()}
@@ -625,6 +656,8 @@ def _run(r):
             lower = int(expected.to_integral_value(rounding=ROUND_FLOOR))
             remainder = expected-lower
             coords = ["biology-v1",scope,period,*coord]
+            from .validation_boundary import require_execution
+            require_execution()
             digest = canonical_hash([seed,*coords])
             # Compare integers exactly (no division/float rounding of entropy).
             numerator, denominator = remainder.as_integer_ratio()
@@ -1225,7 +1258,7 @@ def _run(r):
         if feed_expiries:
             body["feed_expiries"] = json_safe(feed_expiries)
             body["expiry_exceptions"] = json_safe(expiry_exceptions)
-        if exposures:
+        if row.get("disease_exposures"):
             body["disease_exposures"] = json_safe(row["disease_exposures"])
         if any(rule["chronic"] for rule in rules.values()):
             active = defaultdict(int)
