@@ -25,7 +25,7 @@ PACKET_REQUIRED = {"schema", "materials", "source_receipts", "approval", "accoun
                    "inventory_map", "period_ends", "audit"}
 PACKET_OPTIONAL = {"biology", "procurement", "production", "joint", "research_timeline"}
 OPENING_BASE = {"clock", "accounts", "restricted_accounts", "inventory", "cohorts", "contracts", "authorizations"}
-OPENING_OPTIONAL = {"projects", "facilities", "suppliers", "knowledge", "security"}
+OPENING_OPTIONAL = {"projects", "facilities", "suppliers", "knowledge", "security", "cohort_maturity"}
 CASH_FIELDS = {"free", "restricted", "research", "committed"}
 POLICY_FIELDS = {"sweep_rate", "sweep_cap", "named_rate", "research_target", "operating_target", "long_target"}
 LOT_FIELDS = {"id", "family", "site", "owner", "flow", "unit", "grade", "release", "renewable", "living", "quantity", "reserved", "source"}

@@ -10,7 +10,7 @@ from copy import deepcopy
 from decimal import Decimal, Context, localcontext
 import re
 
-from .materials import Cash, evidence, label, integer, need, num, run_materials
+from .materials import Cash, evidence, label, integer, need, num, run_materials, parse_cohorts, validate_cohort_horizon
 from .operator_codec import canonical_hash, json_safe
 from .source_values import ACTUAL_AUTHORITIES, AuthorityClass, EvidenceLayer
 
@@ -134,6 +134,16 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, befor
         _source(r[key], allowed_sources, opening, require_actual=True)
     for key in ("opening_lots","cohorts","registry"):
         _source_tree(r[key], allowed_sources, opening, require_actual=True)
+    # The private GM opening, not an agent's packet, binds exact dated pending
+    # cohort counts and dates. Source-receipt IDs alone do not attest values.
+    cohort_opening=parse_cohorts(r["cohorts"],opening,"preview")
+    scheduled={cid:c["maturity_schedule"] for cid,c in cohort_opening.items() if "maturity_schedule" in c}
+    trusted=gm_opening.get("cohort_maturity",{})
+    need(type(trusted) is dict and canonical_hash(trusted)==canonical_hash(scheduled),
+         "GM cohort maturity schedule differs from independently prepared opening")
+    # Run this on both preflight and direct evaluation before a stochastic
+    # operation or trusted research callback can be reached.
+    validate_cohort_horizon(cohort_opening,r["periods"],"preview")
     m = packet["account_map"]
     _fields(m, ACCOUNT_KEYS)
     need(len(set(map(label, m.values()))) == len(ACCOUNT_KEYS), "GM accounts must be segregated")

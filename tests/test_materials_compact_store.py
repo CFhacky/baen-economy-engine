@@ -66,7 +66,7 @@ class CompactStoreAcceptance(unittest.TestCase):
                                   authorization="ward",independent_assay="assay")],replay=False),
                   month(4,[event(4,"cohort_update","grow",replay=False,cohort="colony",
                                 laid=1,hatched=2,matured=1,egg_loss=0,juvenile_loss=0,loss=1,reserve=3)],replay=False),
-                  replay=False,cohorts=[census(replay=False)],recurring=[rule])
+                  replay=False,cohorts=[dict(census(replay=False),maturity_schedule=[dict(period=4,count=1,source=evidence(0,False))])],recurring=[rule])
         self.compare(r,[1,1,2])
 
     def test_contract_escrow_journals_and_lot_ancestry_exact(self):

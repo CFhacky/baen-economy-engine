@@ -424,7 +424,7 @@ def _lot_snapshot(rows, period, mode):
 
 
 def _cohort_snapshot(rows):
-    return {row["id"]:{k:row[k] for k in ("adults","reserve","eggs","juveniles","site","owner","held")}
+    return {row["id"]:{k:row[k] for k in ("adults","reserve","eggs","juveniles","site","owner","held","maturity_schedule") if k in row}
             for row in rows}
 
 
@@ -458,7 +458,12 @@ def _actual_checkpoint(previous, opening, cumulative, period):
     need(_lot_snapshot(opening["opening_lots"],period,"preview")==
          _lot_snapshot(state["lots"],period,"preview"),
          "next opening inventory differs from observed close")
-    need(_cohort_snapshot(opening["cohorts"])==state["cohorts"],
+    def cohort_shape(rows):
+        return {cid:{**c,**({"maturity_schedule":sorted(
+                       [{k:v for k,v in tranche.items() if k!="source"} for tranche in c["maturity_schedule"]],
+                       key=lambda tr:tr["period"])} if "maturity_schedule" in c else {})}
+                for cid,c in rows.items()}
+    need(cohort_shape(_cohort_snapshot(opening["cohorts"]))==cohort_shape(state["cohorts"]),
          "next opening cohorts differ from observed close")
     book=ContractBook()
     book.load_opening(opening.get("opening_contracts",[]),period,"preview",set(opening["eligible_owners"]))

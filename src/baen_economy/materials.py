@@ -5,10 +5,11 @@ primitives. No built-in species yield, prices, population, or campaign dates.
 """
 from __future__ import annotations
 from dataclasses import dataclass, replace
+from copy import deepcopy
 from decimal import Decimal, Context, ROUND_DOWN, ROUND_HALF_EVEN, localcontext
 import hashlib
 from typing import Any
-from .source_values import exact_decimal, AuthorityClass, EvidenceLayer, EvidenceReference
+from .source_values import exact_decimal, AuthorityClass, EvidenceLayer, EvidenceReference, ACTUAL_AUTHORITIES
 from .stockflow import InventoryPosition, available_quantity
 from .operator_codec import canonical_dumps, canonical_hash, json_safe
 from .operator_dice import _die, classify_3d6
@@ -142,6 +143,121 @@ def evidence(e, period, mode):
              ref.layer not in {EvidenceLayer.FUTURE_REFERENCE, EvidenceLayer.UNCONFIRMED},
              "future or unconfirmed evidence cannot supply a preview quantity")
     return e
+
+
+def maturity_schedule(rows, juveniles, opening, mode, *, require_actual=False):
+    """Parse independently dated opening juveniles; an absent row means unknown.
+
+    One tranche per earliest eligible period, with source receipt. The count
+    may be smaller than current census: the remainder is undated, not zero.
+    """
+    need(type(rows) is list and len(rows)<=10000, "invalid cohort maturity schedule")
+    schedule=[]; seen=set()
+    for row in rows:
+        need(type(row) is dict and set(row)=={"period","count","source"},
+             "invalid cohort maturity tranche")
+        due=integer(row["period"],"earliest maturity period")
+        n=integer(row["count"],"dated juvenile count",1)
+        need(due not in seen,"duplicate cohort maturity period")
+        seen.add(due)
+        src=evidence(row["source"],opening,mode)
+        if require_actual:
+            need(src["period"]==opening and
+                 AuthorityClass(src["authority"]) in ACTUAL_AUTHORITIES and
+                 EvidenceLayer(src["layer"])==EvidenceLayer.CURRENT_ACTUAL,
+                 "cohort maturity schedule requires current actual opening evidence")
+        schedule.append({"period":due,"count":n,"source":deepcopy(src)})
+    need(sum(row["count"] for row in schedule)<=juveniles,
+         "dated juveniles exceed opening census")
+    return sorted(schedule,key=lambda row:row["period"])
+
+
+def parse_cohorts(rows, opening, mode):
+    cohorts={}
+    need(type(rows) is list,"cohort register must be a list")
+    for c in rows:
+        key=label(c["id"]); need(key not in cohorts,"duplicate cohort")
+        src=evidence(c["source"],opening,mode)
+        # Reject accidental misspellings instead of treating an intended
+        # maturity restriction as a legacy, undated cohort.
+        fields={"id","source","adults","reserve","eggs","juveniles","site","owner","held"}
+        need(fields<=set(c)<=fields|{"maturity_schedule"},"invalid cohort fields")
+        data={"adults":integer(c["adults"],"adults"),"reserve":integer(c["reserve"],"reserve"),
+              "eggs":integer(c["eggs"],"eggs"),"juveniles":integer(c["juveniles"],"juveniles"),
+              "site":label(c["site"]),"owner":label(c["owner"]),"held":boolean(c["held"],"held")}
+        need(data["reserve"]<=data["adults"],"cohort reserve exceeds census")
+        if "maturity_schedule" in c:
+            actual=(mode=="preview" and AuthorityClass(src["authority"]) in ACTUAL_AUTHORITIES and
+                    EvidenceLayer(src["layer"])==EvidenceLayer.CURRENT_ACTUAL)
+            data["maturity_schedule"]=maturity_schedule(c["maturity_schedule"],data["juveniles"],opening,mode,
+                                                       require_actual=actual)
+        cohorts[key]=data
+    return cohorts
+
+
+def apply_cohort_event(cohorts, e, period, mode, updated):
+    """Deterministic shared stage validation; used at preflight and execution."""
+    need("maturity_schedule" not in e and "cohort_maturity" not in e,
+         "cohort event cannot introduce or amend a maturity schedule")
+    key=label(e["cohort"])
+    need(key in cohorts,"unknown cohort")
+    c=cohorts[key]
+    if e["op"]=="cohort_hold":
+        label(e["authorization"])
+        held=boolean(e["held"],"held")
+        if not held: label(e["independent_assay"])
+        c["held"]=held
+        return
+    need(e["op"]=="cohort_update","unexpected cohort event")
+    need(key not in updated,"cohort already updated this period")
+    updated.add(key)
+    need(not c["held"] or mode=="replay",
+         "held cohort cannot be advanced in a forecast; observed census may be recorded")
+    laid=integer(e["laid"],"laid")
+    hatched=integer(e["hatched"],"hatched")
+    matured=integer(e["matured"],"matured")
+    egg_loss=integer(e["egg_loss"],"egg loss")
+    juvenile_loss=integer(e["juvenile_loss"],"juvenile loss")
+    loss=integer(e["loss"],"adult loss")
+    need(hatched+egg_loss<=c["eggs"] and matured+juvenile_loss<=c["juveniles"]
+         and loss<=c["adults"],"cohort stage exceeds opening census")
+    # Legacy historical observations retain their old results/hashes. All
+    # future/coarse maturity requires dated opening evidence; current event
+    # projections cannot create or amend the maturity schedule.
+    if "maturity_schedule" in c or mode=="preview":
+        schedule=c.get("maturity_schedule",[])
+        remaining=[]; unallocated_loss=juvenile_loss
+        for row in schedule:
+            # Without an independently identified lost tranche, debit earliest
+            # dated stock first: never overstate remaining eligible capacity.
+            debit=min(row["count"],unallocated_loss)
+            n=row["count"]-debit; unallocated_loss-=debit
+            if n: remaining.append({**row,"count":n})
+        eligible=sum(row["count"] for row in remaining if row["period"]<=period)
+        need(matured<=eligible,"cohort maturation exceeds source-dated eligible juveniles")
+        remainder=matured; after=[]
+        for row in remaining:
+            debit=min(row["count"],remainder) if row["period"]<=period else 0
+            n=row["count"]-debit; remainder-=debit
+            if n: after.append({**row,"count":n})
+        if "maturity_schedule" in c: c["maturity_schedule"]=after
+    c["eggs"]+=laid-hatched-egg_loss
+    c["juveniles"]+=hatched-matured-juvenile_loss
+    c["adults"]+=matured-loss
+    c["reserve"]=integer(e["reserve"],"reserve")
+    need(c["reserve"]<=c["adults"],"reserve exceeds census")
+
+
+def validate_cohort_horizon(cohorts, periods, mode):
+    """Before any roll/callback, validate all explicit cohort changes on a copy."""
+    shadow=deepcopy(cohorts)
+    for p in periods:
+        updated=set()
+        for e in p["events"]:
+            if e.get("op") in {"cohort_update","cohort_hold"}:
+                period=integer(p["period"],"period")
+                evidence(e["source"],period,mode)
+                apply_cohort_event(shadow,e,period,mode,updated)
 
 
 @dataclass(frozen=True)
@@ -364,14 +480,7 @@ def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _cap
     if "registry" in r:
         from .industrial_registry import MaterialRegistry
         registry=MaterialRegistry(r["registry"],opening_period,mode)
-    cohorts={}
-    for c in r["cohorts"]:
-        key=label(c["id"]); need(key not in cohorts,"duplicate cohort")
-        evidence(c["source"],opening_period,mode)
-        cohorts[key]={"adults":integer(c["adults"],"adults"),"reserve":integer(c["reserve"],"reserve"),
-                      "eggs":integer(c["eggs"],"eggs"),"juveniles":integer(c["juveniles"],"juveniles"),
-                      "site":label(c["site"]),"owner":label(c["owner"]),"held":boolean(c["held"],"held")}
-        need(cohorts[key]["reserve"]<=cohorts[key]["adults"],"cohort reserve exceeds census")
+    cohorts=parse_cohorts(r["cohorts"],opening_period,mode)
     def add(lot):
         need(lot.id not in lots,"duplicate lot id")
         if registry is not None: registry.validate(lot)
@@ -413,6 +522,7 @@ def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _cap
         from .materials_checkpoint_state import restore_state
         previous_period,parent_hash,lots,cash,cohorts,seen,recovery_seen,purchase_documents,contract_book = restore_state(
             _resume, r, registry)
+    validate_cohort_horizon(cohorts,periods,mode)
     for i,p in enumerate(periods,1):
         period=integer(p["period"],"period"); need(period==previous_period+i,"nonconsecutive period")
         evidence(p["source"],period,mode)
@@ -538,30 +648,10 @@ def _run(r, *, after_close=None, _opening_research_cash=None, _resume=None, _cap
                 add(lot); record(lot.id,lot.quantity); receipt["quantity"]=lot.quantity
                 receipt["paid"]=cost(e)
             elif op=="cohort_update":
-                c=cohorts[e["cohort"]]
-                need(e["cohort"] not in updated_cohorts,"cohort already updated this period")
-                updated_cohorts.add(e["cohort"])
-                need(not c["held"] or mode=="replay",
-                     "held cohort cannot be advanced in a forecast; observed census may be recorded")
-                laid=integer(e["laid"],"laid")
-                hatched=integer(e["hatched"],"hatched")
-                matured=integer(e["matured"],"matured")
-                egg_loss=integer(e["egg_loss"],"egg loss")
-                juvenile_loss=integer(e["juvenile_loss"],"juvenile loss")
-                loss=integer(e["loss"],"adult loss")
-                need(hatched+egg_loss<=c["eggs"] and matured+juvenile_loss<=c["juveniles"]
-                     and loss<=c["adults"],"cohort stage exceeds opening census")
-                c["eggs"]+=laid-hatched-egg_loss
-                c["juveniles"]+=hatched-matured-juvenile_loss
-                c["adults"]+=matured-loss
-                c["reserve"]=integer(e["reserve"],"reserve")
-                need(c["reserve"]<=c["adults"],"reserve exceeds census")
+                apply_cohort_event(cohorts,e,period,mode,updated_cohorts)
                 receipt["paid"]=cost(e)
             elif op=="cohort_hold":
-                c=cohorts[e["cohort"]]
-                label(e["authorization"])
-                c["held"]=boolean(e["held"],"held")
-                if not c["held"]: label(e["independent_assay"])
+                apply_cohort_event(cohorts,e,period,mode,updated_cohorts)
                 receipt["paid"]=cost(e)
             elif op=="transfer":
                 lid=label(e["lot_id"]); prior=lots[lid]

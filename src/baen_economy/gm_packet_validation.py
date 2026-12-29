@@ -1,6 +1,7 @@
 """Input-only checks independent of prospective stock, money, or dice."""
 from .materials import (Lot, Policy, Cash, boolean, evidence, integer, label,
-                        money, need, num, invoice_terms, invoice_value, process_yield, unique_harvest_rules)
+                        money, need, num, invoice_terms, invoice_value, process_yield, unique_harvest_rules,
+                        parse_cohorts, validate_cohort_horizon)
 
 # Validate identifiers and scalar types for every explicitly supplied event,
 # even one following a harvest or negotiation. Balance, available stock,
@@ -110,12 +111,7 @@ def validate_materials_inputs(r):
     for raw in r["opening_lots"]:
         lot=Lot.parse(raw,opening,"preview")
         need(lot.id not in lots,"duplicate lot id"); lots.add(lot.id);registry.validate(lot)
-    cohorts=set()
-    for c in r["cohorts"]:
-        key=label(c["id"]);need(key not in cohorts,"duplicate cohort");cohorts.add(key)
-        evidence(c["source"],opening,"preview");label(c["site"]);label(c["owner"])
-        adults=integer(c["adults"],"adults");integer(c["reserve"],"reserve",0,adults)
-        integer(c["eggs"],"eggs");integer(c["juveniles"],"juveniles");boolean(c["held"],"held")
+    cohorts=parse_cohorts(r["cohorts"],opening,"preview")
     periods=r["periods"]
     need(type(periods) is list and 1<=len(periods)<=120,"invalid periods")
     seen=set()
@@ -143,3 +139,4 @@ def validate_materials_inputs(r):
             for period in range(max(start,opening+1),min(end,opening+len(periods))+1):
                 scheduled[period].append(e)
     for events in scheduled.values(): unique_harvest_rules(events)
+    validate_cohort_horizon(cohorts,periods,"preview")

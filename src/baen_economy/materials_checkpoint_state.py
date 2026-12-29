@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from .materials import Cash, Lot, ZERO, boolean, evidence, integer, label, money, need, num
+from .materials import Cash, Lot, ZERO, boolean, evidence, integer, label, money, need, num, maturity_schedule
 from .operator_codec import canonical_hash, json_safe
 from .source_values import exact_decimal
 
@@ -97,7 +97,7 @@ def restore_state(state, request, registry):
     cohorts = {}
     need(type(state["cohorts"]) is dict, "checkpoint cohorts malformed")
     for cid, row in state["cohorts"].items():
-        _keys(row, {"adults","reserve","eggs","juveniles","site","owner","held"},
+        _keys({k:v for k,v in row.items() if k!="maturity_schedule"}, {"adults","reserve","eggs","juveniles","site","owner","held"},
               "unsupported checkpoint cohort")
         # Individual updates can accumulate above the single-event cap. Do
         # not incorrectly apply that cap to the already-reconciled census.
@@ -106,6 +106,9 @@ def restore_state(state, request, registry):
              and counts["reserve"] <= counts["adults"], "invalid checkpoint census")
         cohorts[label(cid)] = {**counts, "site": label(row["site"]), "owner": label(row["owner"]),
                                "held": boolean(row["held"], "checkpoint cohort hold")}
+        if "maturity_schedule" in row:
+            cohorts[cid]["maturity_schedule"]=maturity_schedule(
+                row["maturity_schedule"],counts["juveniles"],request["opening_period"],mode)
     seen = _unique(state["event_ids"], event_ids=True)
     recoveries = _unique(state["recovery_ids"], 2)
     purchases = _unique(state["purchase_documents"], 2)

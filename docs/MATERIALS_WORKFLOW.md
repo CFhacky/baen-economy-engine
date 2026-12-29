@@ -78,9 +78,34 @@ Operations:
   per cohort per period. Cohort hold/release needs authorization and an assay
   for release. Held cohorts cannot be advanced in a preview or harvested through
   a linked rule. Observed census changes during a hold are allowed in replay
-  so mortality is not erased. Real breeding maturation, ecology, diet, sex-specific fecundity, ward
-  checks and location-specific hazards must be independently specified and
-  authorized; this release does not invent them.
+  so mortality is not erased.
+- Coarse preview maturation additionally requires opening cohort
+  `maturity_schedule`: an optional list of unique earliest eligible
+  `{"period": 2, "count": 3, "source": {...}}` tranches. Dates and counts must
+  be exact integers and the summed dated count cannot exceed opening
+  juveniles. For current actual opening cohorts the tranche source must
+  be current actual at the opening checkpoint. The schedule remains in
+  the closing cohort (and compact continuation) with only unconsumed
+  dated counts. Missing/partial schedule means the undated remainder
+  cannot mature in preview; it does not mean the animals are absent.
+  Unallocated juvenile losses conservatively debit earliest dated stock
+  before maturation, so uncertainty cannot overstate eligible survivors.
+  New hatchlings remain undated in this coarse model; use separately
+  qualified autonomous biology for prospective life-cycle tracking, or a
+  freshly reconciled, source-dated opening when available. No event may
+  introduce/amend a maturity schedule. Legacy dated-observation replay
+  without a schedule remains unchanged; run pre-existing preview journals
+  through explicit reconciliation if the calculator fingerprint has changed.
+  The GM bridge additionally requires exact canonical equality with a
+  separately prepared trusted host opening `cohort_maturity` mapping
+  (cohort ID to sorted tranche list, not a value derived from the submitted
+  packet); receipt hashes authenticate source reads, not transcribed claims.
+  Both preflight and direct execution validate the entire coarse cohort
+  horizon before stochastic operations or research callbacks. This only
+  establishes earliest eligibility, not automatic maturation or authority
+  to breed, collect or release protected stock. Real ecology, diet,
+  sex-specific fecundity, ward and location-specific hazards still require
+  independently specified and authorized evidence.
 - reserve, consume, discard, sale, internal_issue: quantity in lot unit.
   Sale records a unique accepted and fully settled contract, buyer and unit
   price. No living/strategic/sealed/quarantined commercial release.
