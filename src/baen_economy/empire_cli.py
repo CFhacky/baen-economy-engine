@@ -374,6 +374,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="apply the explicit +3 Vara-active modifier for this preview",
     )
+    run.add_argument("--sector-conditions",type=Path,help="explicit sourced monopoly and manager declarations as JSON")
     run.add_argument("--format", choices=("json", "report"), default="report")
     run.add_argument(
         "--no-prepare-products",
@@ -444,6 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"- {item['name']}: {item['boundary']} — {item['status']}")
             return 0
         if args.command == "run":
+            conditions=json.loads(args.sector_conditions.read_text(encoding="utf-8")) if args.sector_conditions else None
             if args.prepare_products:
                 with source_product_environment(args.product_root):
                     payload = run_empire_business_turn(
@@ -451,6 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         month_label=args.month,
                         market_condition=args.market,
                         vara_active=args.vara_active,
+                        sector_conditions=conditions,
                     )
             else:
                 payload = run_empire_business_turn(
@@ -458,6 +461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     month_label=args.month,
                     market_condition=args.market,
                     vara_active=args.vara_active,
+                    sector_conditions=conditions,
                 )
             if args.format == "json":
                 _json(payload)

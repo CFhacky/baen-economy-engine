@@ -16,8 +16,11 @@ from .industrial_registry import MaterialRegistry
 from .materials import Lot, ONE, ZERO, boolean, evidence, integer, label, money, need, num
 from .operator_codec import canonical_hash, json_safe
 
-SCHEMA = "tnp.economy.biology-simulation-request/1"
-RESULT_SCHEMA = "tnp.economy.biology-simulation-result/1"
+LEGACY_SCHEMA = "tnp.economy.biology-simulation-request/1"
+LEGACY_RESULT_SCHEMA = "tnp.economy.biology-simulation-result/1"
+SCHEMA = "tnp.economy.biology-simulation-request/2"
+RESULT_SCHEMA = "tnp.economy.biology-simulation-result/2"
+ALGORITHM = "biology-v2"
 
 
 def _rate(value, name):
@@ -262,8 +265,124 @@ def _validate_rules(rows, opening):
     return rules
 
 
+def _compact_cohorts(groups, pregnancies, rules, scope, period, phase, events):
+    """Aggregate equivalent unnamed cohorts, preserving counts and ancestry.
+
+    No individual identity or chronic/genotype/pedigree state may be collapsed.
+    Source equality is required; compaction therefore cannot blur differently
+    sourced populations. Parent references are unioned on the closing group;
+    the merge receipt retains each input count, reserve and original parents.
+    Active maternity references follow the living group, while sire and dam
+    identities at conception remain frozen for offspring provenance.
+    """
+    need(phase in {"opening","closing"}, "invalid compaction phase")
+    eligible_at = period if phase == "opening" else period+1
+    buckets = defaultdict(list)
+    output = {}
+    heads_before = sum(g["count"] for g in groups.values())
+    reserved_before = sum(g["reserved"] for g in groups.values())
+    for gid,g in sorted(groups.items()):
+        rule = rules[g["species"]]
+        if ("individual_id" in g or rule["offspring_tracking"] != "cohort"
+                or "chronic_condition" in g or "genotype" in g
+                or "parent_individual_ids" in g):
+            output[gid] = g
+            continue
+        if "last_collections" in g:
+            completed = {aid:last for aid,last in g["last_collections"].items()
+                         if eligible_at-last >= rule["harvests"][aid]["cooldown"]}
+            if completed:
+                g["last_collections"] = {aid:last for aid,last in g["last_collections"].items()
+                                         if aid not in completed}
+                events.append(dict(op="collection_recovery_completed",group=gid,
+                                   completed=completed,eligible_period=eligible_at,phase=phase))
+        # Reserve category is a count, not a different phenotype: care still
+        # partitions reserved and free independently, as it did before.
+        state = {k:v for k,v in g.items() if k not in {"id","count","reserved","parent_groups"}}
+        buckets[canonical_hash(state)].append(g)
+    mapped = {}
+    for state_hash, members in sorted(buckets.items()):
+        if len(members) == 1:
+            row = members[0]
+            output[row["id"]] = row
+            continue
+        ids = [g["id"] for g in members]
+        gid = _identity(ALGORITHM,scope,period,"cohort-merge",phase,state_hash,ids)
+        need(gid not in output and gid not in groups,"duplicate merged cohort identity")
+        row = deepcopy(members[0])
+        row.update(id=gid,count=sum(g["count"] for g in members),
+                   reserved=sum(g["reserved"] for g in members),
+                   parent_groups=sorted({parent for g in members for parent in g["parent_groups"]}))
+        need(row["count"]<=10**9,"merged cohort count limit exceeded")
+        output[gid] = row
+        mapped.update({old:gid for old in ids})
+        events.append(dict(op="cohort_merge",group=gid,phase=phase,
+                           state_key_hash=state_hash,
+                           inputs=[dict(id=g["id"],count=g["count"],reserved=g["reserved"],
+                                        parent_groups=list(g["parent_groups"])) for g in members],
+                           count=row["count"],reserved=row["reserved"],
+                           parent_groups=row["parent_groups"],source=row["source"]))
+    for p in pregnancies.values():
+        if p["female_group"] in mapped:
+            old = p["female_group"]
+            p["female_group"] = mapped[old]
+            events.append(dict(op="pregnancy_relinked",pregnancy=p["id"],from_group=old,
+                               to_group=p["female_group"],phase=phase))
+    # Duplicate cohort pregnancy records with identical current mother, sire,
+    # due/conception time, lineage, source and frozen pedigree are compatible.
+    # Reserve and original dam groups remain in separate receipt fields. More
+    # complex individually tracked histories retain their original records.
+    gestation_buckets = defaultdict(list)
+    gestations = {}
+    gestation_heads = sum(p["females"] for p in pregnancies.values())
+    gestation_reserved = sum(p["reserved_females"] for p in pregnancies.values())
+    for pid,p in sorted(pregnancies.items()):
+        g = output[p["female_group"]]
+        if ("individual_id" in g or rules[g["species"]]["offspring_tracking"]!="cohort"
+                or "parent_individual_ids" in p or "parent_genotypes" in p):
+            gestations[pid] = p
+            continue
+        state = {k:v for k,v in p.items()
+                 if k not in {"id","females","reserved_females","conceived_female_groups"}}
+        # Preserve the explicit reserved/free gestation segment boundaries.
+        reserve_kind = ("reserved" if p["reserved_females"]==p["females"]
+                        else "free" if not p["reserved_females"] else "mixed")
+        gestation_buckets[canonical_hash([state,reserve_kind])].append(p)
+    for state_hash,members in sorted(gestation_buckets.items()):
+        if len(members)==1:
+            gestations[members[0]["id"]] = members[0]
+            continue
+        ids = [p["id"] for p in members]
+        pid = _identity(ALGORITHM,scope,period,"pregnancy-merge",phase,state_hash,ids)
+        need(pid not in gestations and pid not in pregnancies,"duplicate merged pregnancy identity")
+        row = deepcopy(members[0])
+        row.update(id=pid,females=sum(p["females"] for p in members),
+                   reserved_females=sum(p["reserved_females"] for p in members),
+                   conceived_female_groups=sorted({gid for p in members for gid in p["conceived_female_groups"]}))
+        gestations[pid]=row
+        events.append(dict(op="pregnancy_merge",pregnancy=pid,phase=phase,
+                           inputs=[dict(id=p["id"],females=p["females"],
+                                        reserved_females=p["reserved_females"],
+                                        conceived_female_groups=list(p["conceived_female_groups"]))
+                                   for p in members],
+                           female_group=row["female_group"],male_group=row["male_group"],
+                           females=row["females"],reserved_females=row["reserved_females"],
+                           conceived_female_groups=row["conceived_female_groups"],
+                           source=row["source"]))
+    need(sum(g["count"] for g in output.values())==heads_before
+         and sum(g["reserved"] for g in output.values())==reserved_before,
+         "cohort compaction conservation failed")
+    need(sum(p["females"] for p in gestations.values())==gestation_heads
+         and sum(p["reserved_females"] for p in gestations.values())==gestation_reserved,
+         "pregnancy compaction conservation failed")
+    return output,gestations
+
+
 def _run(r):
-    need(isinstance(r, dict) and r.get("schema") == SCHEMA, "wrong biological simulation schema")
+    need(isinstance(r, dict) and r.get("schema") in {SCHEMA, LEGACY_SCHEMA}, "wrong biological simulation schema")
+    current = r["schema"] == SCHEMA
+    def identity(*parts):
+        return _identity(ALGORITHM, *parts) if current else _identity(*parts)
     need(r["mode"] == "preview", "autonomous biology is preview only; replay observed events using run_biology")
     opening = integer(r["opening_period"], "opening period")
     scope, seed = label(r["scope"]), label(r["seed"])
@@ -439,6 +558,11 @@ def _run(r):
         pregnancies[pid] = dict(id=pid, female_group=female["id"], male_group=father_id,
                                male_lineage=male_lineage, offspring_lineage=pair["lineage"], females=n,
                                reserved_females=reserve, conceived_period=conceived, due_period=due, source=p["source"])
+        if current:
+            mothers = [label(x) for x in _list(p.get("conceived_female_groups", [female["id"]]),
+                                               "conception-time female groups")]
+            need(mothers and len(mothers) == len(set(mothers)), "invalid conception-time female group records")
+            pregnancies[pid]["conceived_female_groups"] = mothers
         known_parents = [g["individual_id"] for g in (female, groups.get(father_id,{})) if "individual_id" in g]
         if "parent_individual_ids" in p:
             recorded = [label(x) for x in _list(p["parent_individual_ids"],"pregnancy individual parents")]
@@ -498,6 +622,8 @@ def _run(r):
                          pregnancies=pregnancies, lots=lots, source=r["source"],
                          species_rules=r["species_rules"],stock_policies=r["stock_policies"],
                          registry=r["registry"],held_sites=sorted(previous_holds),seed_hash=canonical_hash(seed))
+    if current:
+        opening_state["simulation_algorithm"] = ALGORITHM
     if "opening_feed_expiries" in r:
         opening_state["feed_expiries"] = feed_expiries
     parent_hash = canonical_hash(opening_state)
@@ -595,6 +721,9 @@ def _run(r):
         opening_quantity = {lid: lot.quantity for lid, lot in lots.items()}
         births = losses = culled = 0
         materials_events, biological_events, rolls, feed_report = [], [], [], []
+        if current and offset == 1:
+            groups, pregnancies = _compact_cohorts(groups, pregnancies, rules, scope, period,
+                                                   "opening", biological_events)
         deltas = {}
         expiry_exceptions = []
         treatment_report = []
@@ -636,7 +765,7 @@ def _run(r):
             if discard:
                 lots[lid] = replace(lot,quantity=lot.quantity-discard)
                 add_delta(lid,-discard)
-                add_material_event(dict(id=_identity(scope,period,"expired-feed",lid),
+                add_material_event(dict(id=identity(scope,period,"expired-feed",lid),
                                         op="discard",lot_id=lid,unit=lot.unit,quantity=discard,
                                         source=period_source,expiry_source=expiry["source"]))
                 biological_events.append(dict(op="feed_expired",lot_id=lid,family=lot.family,
@@ -655,7 +784,7 @@ def _run(r):
             expected = Decimal(count)*rate
             lower = int(expected.to_integral_value(rounding=ROUND_FLOOR))
             remainder = expected-lower
-            coords = ["biology-v1",scope,period,*coord]
+            coords = [ALGORITHM if current else "biology-v1",scope,period,*coord]
             from .validation_boundary import require_execution
             require_execution()
             digest = canonical_hash([seed,*coords])
@@ -675,8 +804,8 @@ def _run(r):
             count_groups = n if split else 1
             need(len(groups)+count_groups<=10000, "generated cohort limit exceeded")
             for index in range(count_groups):
-                gid = _identity(scope, period, "cohort", *token, sex, "individual", index) if split else \
-                      _identity(scope, period, "cohort", *token, sex)
+                gid = identity(scope, period, "cohort", *token, sex, "individual", index) if split else \
+                      identity(scope, period, "cohort", *token, sex)
                 need(gid not in groups, "duplicate generated cohort")
                 row = dict(**{f:template[f] for f in ("owner","site","species")}, id=gid,
                            stage=stage, sex=sex, lineage=lineage or template["lineage"],
@@ -690,7 +819,7 @@ def _run(r):
                     if "parent_individual_ids" in template:
                         row["parent_individual_ids"] = template["parent_individual_ids"]
                 elif split:
-                    iid = _identity(gid, "individual")
+                    iid = identity(gid, "individual")
                     need(iid not in individual_ids, "duplicate generated individual")
                     individual_ids.add(iid)
                     row["individual_id"] = iid
@@ -783,7 +912,7 @@ def _run(r):
                 if not lots[lid].available:
                     feed_index[(*key,lot.grade)].popleft()
                 add_delta(lid,-quantity)
-                add_material_event(dict(id=_identity(scope,period,"treatment",g["id"],disease_id,lid),
+                add_material_event(dict(id=identity(scope,period,"treatment",g["id"],disease_id,lid),
                                         op="consume",lot_id=lid,unit=lot.unit,quantity=quantity,
                                         source=period_source,biological_group=g["id"],
                                         biological_rule=treatment["source"],treatment_plan=plan["source"]))
@@ -817,7 +946,7 @@ def _run(r):
                     if not lots[lid].available:
                         feed_index[(*key,lot.grade)].popleft()
                     add_delta(lid, -qty)
-                    add_material_event(dict(id=_identity(scope,period,"feed",g["id"],s["pid"],s["reserved"],lid),
+                    add_material_event(dict(id=identity(scope,period,"feed",g["id"],s["pid"],s["reserved"],lid),
                                              op="consume", lot_id=lid, unit=lot.unit, quantity=qty,
                                              source=period_source, biological_group=g["id"], biological_rule=diet["source"]))
                     remaining -= qty
@@ -1003,16 +1132,18 @@ def _run(r):
             births += n
             head_counts[key] += n
             reserve = draw(n,rule["offspring_reserve_fraction"],"offspring-reserve",p["id"],s["reserved"])
+            cohort_parents = ([*p["conceived_female_groups"],p["male_group"]]
+                              if current else [g["id"],p["male_group"]])
             if rule["kind"] == "oviparous":
                 create_group(g,("delivery",p["id"],s["reserved"]),"egg","unsexed",n,reserve,
-                             p["offspring_lineage"],[g["id"],p["male_group"]],p.get("parent_individual_ids"),
+                             p["offspring_lineage"],cohort_parents,p.get("parent_individual_ids"),
                              p.get("parent_genotypes"))
             else:
                 for is_reserved, count in ((True,reserve),(False,n-reserve)):
                     females = draw(count,rule["female_fraction"],"birth-sex",p["id"],s["reserved"],is_reserved)
                     for sex,size in (("female",females),("male",count-females)):
                         create_group(g,("delivery",p["id"],s["reserved"],is_reserved),"juvenile",sex,size,
-                                     size if is_reserved else 0,p["offspring_lineage"],[g["id"],p["male_group"]],
+                                     size if is_reserved else 0,p["offspring_lineage"],cohort_parents,
                                      p.get("parent_individual_ids"),p.get("parent_genotypes"))
             biological_events.append(dict(op="lay" if rule["kind"]=="oviparous" else "birth",
                                            pregnancy=p["id"], mothers=delivered,count=n,reserved=reserve,
@@ -1099,13 +1230,15 @@ def _run(r):
                                                attempted=attempted,conceived=conceived,
                                                pedigree_source=matching["source"],rule_source=rule["source"]))
                 if conceived:
-                    pid = _identity(scope,period,"gestation",female["id"],fseg["reserved"],male["id"],mseg["reserved"])
+                    pid = identity(scope,period,"gestation",female["id"],fseg["reserved"],male["id"],mseg["reserved"])
                     need(pid not in pregnancies, "duplicate generated pregnancy")
                     need(len(pregnancies)<10000, "generated pregnancy limit exceeded")
                     pregnancies[pid] = dict(id=pid,female_group=female["id"],male_group=male["id"],
                                            male_lineage=male["lineage"],offspring_lineage=matching["lineage"],
                                            females=conceived,reserved_females=conceived if fseg["reserved"] else 0,
                                            conceived_period=period,due_period=period+rule["gestation"],source=period_source)
+                    if current:
+                        pregnancies[pid]["conceived_female_groups"] = [female["id"]]
                     known_parents = [g["individual_id"] for g in (female,male) if "individual_id" in g]
                     if known_parents:
                         pregnancies[pid]["parent_individual_ids"] = known_parents
@@ -1140,7 +1273,7 @@ def _run(r):
                                                    action=aid,reason="site hold" if key[1] in holds else "reserve floor"))
                     continue
                 cap = action["max_heads"]
-                for s in segments:
+                for s in list(segments) if current else segments:
                     g = groups[s["gid"]]
                     if (not cap or s["reserved"] or s["pid"] is not None or not s["fed"] or _location(g)!=key
                         or g["stage"]!="adult" or g["sex"] not in action["eligible_sexes"]
@@ -1162,7 +1295,7 @@ def _run(r):
                     if not n:
                         continue
                     cap -= n
-                    record = _identity(scope,period,"harvest",*key,aid,g["id"])
+                    record = identity(scope,period,"harvest",*key,aid,g["id"])
                     for output in action["outputs"]:
                         age = period-g["stage_since"]
                         bands = [threshold for threshold in output["age_yields"] if threshold <= age]
@@ -1170,12 +1303,12 @@ def _run(r):
                         if bands:
                             per_head,yield_source = output["age_yields"][max(bands)]
                             output = dict(output,per_head=per_head)
-                        lot = _output_lot(_identity(record,output["family"]),key,action,output,n,
+                        lot = _output_lot(identity(record,output["family"]),key,action,output,n,
                                           period_source,period,registry)
                         add_lot(lot)
                         # Existing material preview API calls renewable intake
                         # harvest_observed; projected evidence prevents replay.
-                        mat = dict(id=_identity(record,lot.family,"receipt"),source=period_source,
+                        mat = dict(id=identity(record,lot.family,"receipt"),source=period_source,
                                    op="recover" if action["kind"]=="terminal" else "harvest_observed",
                                    lot=json_safe(lot),biological_group=g["id"],biological_rule=action["source"])
                         if yield_source is not None:
@@ -1183,8 +1316,31 @@ def _run(r):
                         if action["kind"]=="terminal":
                             mat["recovery_record"]=record
                         add_material_event(mat)
+                    collected_group = g["id"]
                     if action["cooldown"]:
-                        g.setdefault("last_collections",{})[aid] = period
+                        if current and n < g["count"]:
+                            # Renewable collection rests exactly the fully fed,
+                            # free, nonpregnant heads selected from this segment.
+                            # Pregnant, reserved, unfed and uncollected heads
+                            # remain on their previous recovery state.
+                            need("individual_id" not in g and len(groups)<10000,
+                                 "collection split exceeds cohort bound or splits an individual")
+                            new_id = identity(scope, period, "collection-split", aid, g["id"])
+                            need(new_id not in groups, "duplicate collection split")
+                            split_group = deepcopy(g)
+                            split_group.update(id=new_id, count=n, reserved=0)
+                            g["count"] -= n
+                            s["fed"] -= n
+                            split_group.setdefault("last_collections", {})[aid] = period
+                            groups[new_id] = split_group
+                            segments.append(dict(gid=new_id,reserved=False,pid=None,count=n,
+                                                  fed=n,underfed=0))
+                            collected_group = new_id
+                            biological_events.append(dict(op="collection_split",group=g["id"],
+                                                           collected_group=new_id,count=n,action=aid,
+                                                           record=record,rule_source=action["source"]))
+                        else:
+                            g.setdefault("last_collections",{})[aid] = period
                     if action["kind"]=="terminal":
                         g["count"] -= n
                         s["fed"] -= n
@@ -1197,7 +1353,12 @@ def _run(r):
                     biological_events.append(dict(op="terminal_harvest" if action["kind"]=="terminal" else "collection",
                                                    action=aid,group=g["id"],count=n,record=record,
                                                    rule_source=action["source"],policy_source=policy["source"]))
+                    if current and collected_group != g["id"]:
+                        biological_events[-1]["collection_group"] = collected_group
         groups = {gid:g for gid,g in groups.items() if g["count"]}
+        if current:
+            groups, pregnancies = _compact_cohorts(groups, pregnancies, rules, scope, period,
+                                                   "closing", biological_events)
         active_individuals = set()
         for g in groups.values():
             need(0 <= g["reserved"] <= g["count"] <= 10**9, "cohort reserve or count conservation")
@@ -1271,12 +1432,16 @@ def _run(r):
             body["treatment_plans"] = json_safe(row.get("treatment_plans",[]))
             body["treatment_report"] = json_safe(treatment_report)
             body["requires_adjudication"] = bool(body["requires_adjudication"] or active)
+        if current:
+            body["simulation_algorithm"] = ALGORITHM
         body["state_hash"] = canonical_hash(body)
         parent_hash = body["state_hash"]
         result_periods.append(body)
-    result = json_safe(dict(schema=RESULT_SCHEMA,mode="preview",scope=scope,opening_basis=basis,request_hash=canonical_hash(r),
+    result = json_safe(dict(schema=RESULT_SCHEMA if current else LEGACY_RESULT_SCHEMA,mode="preview",scope=scope,opening_basis=basis,request_hash=canonical_hash(r),
                             periods=result_periods,canonical=False,campaign_time_advanced=False,
                             ledger={"postable":False,"posting_count":0},notion={"write_attempted":False}))
+    if current:
+        result["simulation_algorithm"] = ALGORITHM
     result["result_hash"] = canonical_hash(result)
     return result
 
@@ -1294,7 +1459,7 @@ def _output_lot(lid, key, action, output, count, source, period, registry):
 
 
 def run_biology_simulation(request: dict) -> dict:
-    """Return a deterministic, non-postable prospective simulation and receipts."""
+    """Run /2 current preview, or explicit /1 historical receipt reproduction."""
     with localcontext(Context(prec=64)):
         return _run(request)
 
@@ -1307,8 +1472,13 @@ def main():
     parser = argparse.ArgumentParser(description="Preview sourced biological populations and material flows")
     parser.add_argument("request", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--legacy-reproduce", action="store_true",
+                        help="explicit audit reproduction of historical /1 previews, not a new forecast")
     args = parser.parse_args()
-    result = run_biology_simulation(json.loads(args.request.read_text(encoding="utf-8")))
+    request = json.loads(args.request.read_text(encoding="utf-8"))
+    if isinstance(request,dict) and request.get("schema")==LEGACY_SCHEMA and not args.legacy_reproduce:
+        parser.error("historical /1 preview requires --legacy-reproduce; use /2 for a new forecast")
+    result = run_biology_simulation(request)
     content = json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False)+"\n"
     if args.output:
         with args.output.open("x",encoding="utf-8") as handle:

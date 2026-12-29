@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 from functools import reduce
 from math import gcd, isfinite
 
@@ -49,7 +50,7 @@ def _hash(body):
     return body
 
 
-def _solve(columns, caps):
+def _solve(columns, caps, *, minimize_batches=False):
     """Pinned HiGHS lexicographic optimization; independently check exact rows."""
     n = len(columns)
     need(n <= MAX_COLUMNS and len(caps) <= MAX_ROWS,
@@ -66,7 +67,7 @@ def _solve(columns, caps):
             matrix.append(row[:-1]); upper.append(row[-1])
     utility = [col["utility"] for col in columns]
     costs = [col["cost"] for col in columns]
-    ui = production_planner._integer_row(utility)
+    ui = production_planner._utility_vector(utility)
     ci = production_planner._integer_row(costs)
     bounds = Bounds(np.zeros(n),np.asarray([col["upper"] for col in columns],dtype=float))
     binaries = np.ones(n,dtype=int)
@@ -92,10 +93,11 @@ def _solve(columns, caps):
         return counts
 
     first = solve([-x for x in ui],matrix,[-np.inf]*len(matrix),upper)
-    best = sum((x*v for x,v in zip(first,utility)),ZERO)
+    best = sum((x*Fraction(v) for x,v in zip(first,utility)),Fraction(0))
+    best_int = sum(x*v for x,v in zip(first,ui))
     # No floating rounding of the exact first-stage optimum. The second-stage
     # equality row is integerized from both the objective and its achieved value.
-    row = production_planner._integer_row(utility+[best])
+    row = production_planner._integer_row([Decimal(v) for v in ui]+[Decimal(best_int)])
     # Very fine units or huge utility may exceed the audited coefficient range;
     # reject instead of reporting a numerically unreliable cost optimum.
     if any(ci):
@@ -105,13 +107,31 @@ def _solve(columns, caps):
         second = solve(ci,matrix+([row[:-1]] if lock else []),
                        [-np.inf]*len(matrix)+([row[-1]] if lock else []),
                        upper+([row[-1]] if lock else []))
-        need(sum((x*v for x,v in zip(second,utility)),ZERO)==best,
+        need(sum((x*Fraction(v) for x,v in zip(second,utility)),Fraction(0))==best,
              "joint optimizer altered primary utility during cost minimization")
         need(sum((x*v for x,v in zip(second,costs)),ZERO)<=sum((x*v for x,v in zip(first,costs)),ZERO),
              "joint optimizer did not establish a non-increasing secondary cost")
     else:
         second=first
-    return second,best,sum((x*v for x,v in zip(second,costs)),ZERO),scipy.__version__
+    final_cost = sum((x*v for x,v in zip(second,costs)),ZERO)
+    if minimize_batches and any(c.get("batches",0) for c in columns):
+        # Once utility and spend are locked exactly, minimize gross whole
+        # batches so no free batch can be selected merely to fill surplus.
+        locks = []
+        if any(ui): locks.append(row)
+        if any(ci): locks.append(production_planner._integer_row(costs+[final_cost]))
+        third = solve([c.get("batches",0) for c in columns],
+                      matrix+[r[:-1] for r in locks],
+                      [-np.inf]*len(matrix)+[r[-1] for r in locks],
+                      upper+[r[-1] for r in locks])
+        need(sum((x*Fraction(v) for x,v in zip(third,utility)),Fraction(0))==best and
+             sum((x*v for x,v in zip(third,costs)),ZERO)==final_cost,
+             "joint optimizer altered locked utility or cost during surplus minimization")
+        need(sum(n*c.get("batches",0) for n,c in zip(third,columns)) <=
+             sum(n*c.get("batches",0) for n,c in zip(second,columns)),
+             "joint optimizer did not establish a non-increasing batch count")
+        second=third
+    return second,best,final_cost,scipy.__version__
 
 
 def _plan(r, candidates, production_demand, demands, offers, controls, weights, existing, alternatives):
@@ -124,6 +144,11 @@ def _plan(r, candidates, production_demand, demands, offers, controls, weights, 
     mm=production_planner._plan(r,candidates,production_demand,_model_only=True)
     need(isinstance(weights,dict) and set(weights)=={d["id"] for d in pm["reqs"]},
          "one explicit comparable utility weight required per requisition")
+    if controls.get("allocation_strategy")=="exact_integer_optimizer":
+        # Don't accept two incompatible explicit utility authorities.
+        approved_weights=controls["procurement_weights"]
+        need(all(num(approved_weights[k],"approved utility",positive=True)==num(v,"procurement utility per unit",positive=True)
+                 for k,v in weights.items()),"joint and procurement utility weights conflict")
     raw_weights=deepcopy(weights)
     weights={did:num(v,"procurement utility per unit",positive=True) for did,v in weights.items()}
     need(isinstance(alternatives,dict) and set(alternatives)<=set(weights)
@@ -193,14 +218,21 @@ def _plan(r, candidates, production_demand, demands, offers, controls, weights, 
     # paid or invented as a future-revenue offset. Explicit make-or-buy pairs
     # share one confirmed order cap, including stock and outstanding purchases.
     paired_orders=set(alternatives.values())
-    for t,use,utility,cost,upper in zip(mm["templates"],mm["measures"],mm["objectives"],
-                                      mm["per_cost"],mm["upper"]):
-        use=dict(use)
-        use[("joint_cash",)]=cost
-        oid=t["demand_id"]
-        if oid in paired_orders:
-            use[("fulfillment",oid)]=use[("order",oid)]
-        column(("batch",t["event"]["id"]),use,utility,cost,upper)
+    paired_nets={oid:nets[did] for did,oid in alternatives.items()}
+    lattice_extras={}
+    for did,oid in alternatives.items():
+        prod,_=mm["orders"][oid]
+        lattice_extras[oid]=[paired_nets[oid],
+            *[lot.available for lot in lots_by_product.get(prod,())],
+            *[q["increment"] for q in quotes_by_product.get(prod,())]]
+    manufacturing_columns,manufacturing_caps,surplus_caps=production_planner._batch_columns(
+        mm,paired_nets=paired_nets,lattice_extras=lattice_extras)
+    for key,value in manufacturing_caps.items():
+        cap(key,value)
+    for c in manufacturing_columns:
+        c["use"][("joint_cash",)] = c["cost"]
+        column(c["key"],c["use"],c["utility"],c["cost"],c["upper"])
+        columns[-1]["batches"]=c["batches"]
 
     scales={}
     for prod,lots in lots_by_product.items():
@@ -259,7 +291,7 @@ def _plan(r, candidates, production_demand, demands, offers, controls, weights, 
             column(("active",did,qid),{lower_link:Decimal(low),upper_link:-Decimal(upper)},
                    ZERO,ZERO,1)
 
-    counts,utility,total_cost,version=_solve(columns,caps)
+    counts,utility,total_cost,version=_solve(columns,caps,minimize_batches=any(surplus_caps.values()))
     stock={};orders={};batches={t["event"]["id"]:0 for t in mm["templates"]}
     for col,count in zip(columns,counts):
         if not count:
@@ -344,6 +376,9 @@ def _plan(r, candidates, production_demand, demands, offers, controls, weights, 
             queue.append(dict(kind="production_shortage",id=oid,unit=product[3],amount=qty-used,
                               route="operations_review",
                               next_action="resolve material, labour, capacity or capital bottleneck"))
+    objective,objective_exact=production_planner._utility_report(utility)
+    advanced = bool(any(surplus_caps.values()))
+    fulfillment = production_planner._fulfillment(mm,columns,counts,surplus_caps)
     return _hash(dict(schema=PLAN_SCHEMA,mode="preview",canonical=False,campaign_time_advanced=False,
                       postable=False,writes=0,scope=r["scope"],period=period,
                       input_hash=canonical_hash(dict(materials=r,candidates=candidates,
@@ -356,7 +391,8 @@ def _plan(r, candidates, production_demand, demands, offers, controls, weights, 
                                   presolve=False,time_limit_seconds=production_planner.SOLVER_TIME_LIMIT_SECONDS,
                                   exact_global_optimality_proof=False,
                                   objective="maximize supplied utility, then minimize process cost plus purchase commitments"),
-                      objective=utility,planned_batches=batches,procurement=sourcing,
+                      objective=objective,planned_batches=batches,procurement=sourcing,
+                      **(dict(objective_exact=objective_exact,production_fulfillment=fulfillment) if advanced else {}),
                       planned_spend_and_commitments=total_cost,protected_operating=protected,
                       events=mp["events"],materials_result=verified,resource_audit=resource_rows,
                       decision_queue=queue,make_or_buy_fulfillment=joint_fulfillment))
@@ -388,7 +424,7 @@ def _lot_snapshot(rows, period, mode):
 
 
 def _cohort_snapshot(rows):
-    return {row["id"]:{k:row[k] for k in ("adults","reserve","eggs","juveniles","site","owner","held")}
+    return {row["id"]:{k:row[k] for k in ("adults","reserve","eggs","juveniles","site","owner","held","maturity_schedule") if k in row}
             for row in rows}
 
 
@@ -422,7 +458,12 @@ def _actual_checkpoint(previous, opening, cumulative, period):
     need(_lot_snapshot(opening["opening_lots"],period,"preview")==
          _lot_snapshot(state["lots"],period,"preview"),
          "next opening inventory differs from observed close")
-    need(_cohort_snapshot(opening["cohorts"])==state["cohorts"],
+    def cohort_shape(rows):
+        return {cid:{**c,**({"maturity_schedule":sorted(
+                       [{k:v for k,v in tranche.items() if k!="source"} for tranche in c["maturity_schedule"]],
+                       key=lambda tr:tr["period"])} if "maturity_schedule" in c else {})}
+                for cid,c in rows.items()}
+    need(cohort_shape(_cohort_snapshot(opening["cohorts"]))==cohort_shape(state["cohorts"]),
          "next opening cohorts differ from observed close")
     book=ContractBook()
     book.load_opening(opening.get("opening_contracts",[]),period,"preview",set(opening["eligible_owners"]))

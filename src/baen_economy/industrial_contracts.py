@@ -5,10 +5,19 @@ Accepted delivery creates earned revenue and receivables; release of customer
 funds clears receivables. Refunds only return unapplied advance liabilities.
 No actual journal posting, campaign authority, or automatic negotiation.
 """
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from decimal import Decimal
-from .materials import ZERO, label, num, money, need, boolean, integer, evidence
+from .materials import ZERO, label, num, money, need, boolean, integer, evidence, invoice_terms, invoice_value
 from .source_values import ACTUAL_AUTHORITIES, AuthorityClass, EvidenceLayer
+
+
+def contract_terms(row):
+    quality = {}
+    if "grade" in row or "release" in row:
+        need(row.get("grade") in {"G1","G2","G3","G4"}, "contract requires a qualified grade")
+        need(row.get("release") in {"C0","C1","C2"}, "contract requires an external release class")
+        quality = {"grade": row["grade"], "release": row["release"]}
+    return {**quality, **invoice_terms(row)}
 
 
 @dataclass
@@ -27,10 +36,28 @@ class Contract:
     refunded: Decimal = ZERO
     cleared: Decimal = ZERO
     closed: bool = False
+    _terms: dict = field(default_factory=dict, repr=False)
+
+    # Optional source-declared terms are kept out of legacy serialized rows.
+    # Missing grade/release is not proof of quality.
+    def set_terms(self, row):
+        self._terms = contract_terms(row)
+        return self
+
+    @property
+    def terms(self):
+        return self._terms
+
+    def record(self):
+        return {**{k:v for k,v in asdict(self).items() if k!="_terms"}, **self.terms}
+
+    @property
+    def value(self):
+        return invoice_value(self.quantity, self.unit_price, self.terms)
 
     @property
     def earned(self):
-        return money(str(self.delivered * self.unit_price), "earned revenue")
+        return invoice_value(self.delivered, self.unit_price, self.terms)
 
     @property
     def advance(self):
@@ -41,7 +68,7 @@ class Contract:
         return self.earned - self.cleared
 
     def state(self, period):
-        return {**asdict(self), "earned": self.earned, "advance": self.advance,
+        return {**self.record(), "earned": self.earned, "advance": self.advance,
                 "receivable": self.receivable,
                 "overdue": period >= self.due_period and not self.closed
                 and (self.delivered < self.quantity or self.receivable > ZERO)}
@@ -74,8 +101,8 @@ class ContractBook:
                        num(row["quantity"],positive=True),money(row["unit_price"],"opening unit price"),
                        integer(row["due_period"],"opening due period"),
                        num(row["delivered"]),num(row["rejected"]),money(row["received"]),
-                       money(row["refunded"]),money(row["cleared"]),boolean(row["closed"],"opening closed"))
-            value=money(str(c.quantity*c.unit_price),"contract value")
+                       money(row["refunded"]),money(row["cleared"]),boolean(row["closed"],"opening closed")).set_terms(row)
+            value=c.value
             need(c.delivered<=c.quantity and c.refunded<=c.received and c.advance>=ZERO
                  and c.receivable>=ZERO and c.received-c.refunded<=value,
                  "opening contract balances do not reconcile")
@@ -108,9 +135,9 @@ class ContractBook:
         self.contracts[cid] = Contract(
             cid, seller, buyer, label(e["family"]), label(e["unit"]),
             num(e["quantity"], positive=True), money(e["unit_price"], "unit price"),
-            integer(e["due_period"], "due period", period))
-        # Committed commercial value must be representable in exact cents.
-        money(str(self.contracts[cid].quantity * self.contracts[cid].unit_price))
+            integer(e["due_period"], "due period", period)).set_terms(e)
+        # Explicit rounding terms determine the signed commercial value.
+        self.contracts[cid].value
         return self.contracts[cid]
 
     def get(self, e):
@@ -144,7 +171,7 @@ class ContractBook:
         amount = money(e["amount"])
         need(amount > ZERO, "empty payment")
         self.document("payment", e["payment_receipt"])
-        need(c.received - c.refunded + amount <= c.quantity * c.unit_price,
+        need(c.received - c.refunded + amount <= c.value,
              "payment exceeds contract value")
         c.received += amount
         self.post(c, e["id"], "receive_payment", [
@@ -162,6 +189,9 @@ class ContractBook:
         self.document("delivery", e["delivery_receipt"]); self.document("quality", e["quality_receipt"])
         accepted = num(e["accepted"])
         rejected = num(e["rejected"])
+        if accepted and "grade" in c.terms:
+            need(lot.grade == c.terms["grade"], "contract grade mismatch")
+            need(lot.release == c.terms["release"], "contract release mismatch")
         need(accepted + rejected > ZERO and accepted + rejected <= c.quantity - c.delivered,
              "delivery exceeds remaining order or empty")
         need(accepted + rejected <= lot.available, "attempted delivery exceeds free stock")
@@ -170,7 +200,7 @@ class ContractBook:
             # assay/reclassification or discard must account for their disposition.
             need(e.get("rejected_disposition") == "returned_to_seller",
                  "rejected goods require explicit return; loss is separate")
-        amount = money(str(accepted * c.unit_price))
+        amount = invoice_value(c.delivered + accepted, c.unit_price, c.terms) - c.earned
         if accepted or rejected:
             cut(accepted, rejected)
         c.delivered += accepted

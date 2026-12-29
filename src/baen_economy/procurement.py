@@ -102,6 +102,17 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
     lots = sorted([Lot.parse(r, opening, "preview") for r in request["opening_lots"]],
                   key=lambda lot: lot.id)
     available = {lot.id: lot.available for lot in lots}
+    allocation_strategy = controls.get("allocation_strategy", "greedy_priority")
+    need(isinstance(allocation_strategy,str) and allocation_strategy in {"greedy_priority","exact_integer_optimizer"},
+         "unsupported procurement allocation strategy")
+    weights = controls.get("procurement_weights")
+    if allocation_strategy == "exact_integer_optimizer":
+        need(isinstance(weights,dict) and set(weights)=={d["id"] for d in reqs},
+             "one explicit comparable utility weight required per requisition")
+        for weight in weights.values():
+            num(weight,"procurement utility per unit",positive=True)
+    else:
+        need("procurement_weights" not in controls,"procurement utility weights require exact integer optimizer")
     demands_by_id = {}
     for d in reqs:
         _actual(d["source"], opening)
@@ -115,17 +126,19 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
         demands_by_id[d["id"]] = d
     # Outstanding orders consume cash even when their requisition no longer
     # appears in this cycle. They are committed but not delivered inventory.
+    ignore_overdue = boolean(controls.get("assume_overdue_not_arriving", False), "overdue planning assumption")
     existing_total = ZERO
     old_by_demand = {}
     existing_report = []
     existing_agreements = set()
+    closure_receipts = set()
     for o in old:
         _actual(o["source"], opening)
         op = _registry_product(o, registry, opening)
         need(o["owner"] in owners and label(o["supplier"]) not in owners,
              "purchase must be external and within perimeter")
-        need(o.get("status") == "signed" and o.get("payment_terms") == "on_acceptance",
-             "outstanding commitment requires signed pay-on-acceptance terms")
+        need(o.get("status") in {"signed","cancelled","defaulted"} and o.get("payment_terms") == "on_acceptance",
+             "commitment requires signed or evidenced closed pay-on-acceptance terms")
         agreement = label(o["agreement"])
         need(agreement not in existing_agreements, "duplicate outstanding purchase agreement")
         existing_agreements.add(agreement)
@@ -134,13 +147,30 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
         price = money(o["unit_price"], "signed price")
         value = money(str(remaining*price), "unpaid commitment")
         arrival = integer(o["due_period"], "signed due period")
-        existing_total += value
+        closed = o["status"] != "signed"
+        if closed:
+            label(o.get("closure_authority"))
+            ref = label(o.get("closure_receipt"))
+            need(ref not in closure_receipts, "duplicate procurement closure receipt")
+            closure_receipts.add(ref)
+            outstanding = money(o["remaining_commitment"], "documented remaining liability")
+            need(outstanding <= value, "remaining liability exceeds original unpaid commitment")
+        else:
+            need(not any(k in o for k in ("closure_authority","closure_receipt","remaining_commitment")),
+                 "signed order cannot declare a closure")
+            outstanding = value
+        existing_total += outstanding
         if did in demands_by_id:
             need(op == demands_by_id[did]["_product"], "existing purchase mismatches demand")
-            old_by_demand.setdefault(did, []).append((arrival, o["id"], remaining))
+            if not closed and not (ignore_overdue and arrival < period):
+                old_by_demand.setdefault(did, []).append((arrival, o["id"], remaining))
         existing_report.append({"order_id": o["id"],"demand_id":did,"quantity":remaining,
-                                "due_period":arrival,"outstanding_commitment":value,
-                                "overdue":arrival < period})
+                                "due_period":arrival,"outstanding_commitment":outstanding,
+                                "overdue":not closed and arrival < period,
+                                **({"excluded_from_incoming":True} if (closed or ignore_overdue and arrival < period) else {}),
+                                **({"status":o["status"],"closure_authority":o["closure_authority"],
+                                    "closure_receipt":ref,"prior_commitment":value,
+                                    "released_commitment":value-outstanding,"source":o["source"]} if closed else {})})
     headroom = max(ZERO, cash.free-hold-floor-existing_total)
     available_budget = min(budget, headroom)
     budget_left = available_budget
@@ -349,8 +379,25 @@ def _plan(request, demands, supplier_offers, controls, existing_orders, *, _mode
 
 
 def plan_procurement(materials_request, demands, supplier_offers, *, controls, existing_orders=()):
-    """Prepare deterministic procurement from current evidence, never place orders."""
+    """Prepare procurement proposals, never place orders.
+
+    The explicit exact strategy uses the same joint allocation solver with
+    no manufacturing demands. It requires caller-comparable positive utility
+    weights and the pinned optimizer. The established priority/deadline
+    greedy policy remains available (and is the dependency-free default).
+    """
     with localcontext(Context(prec=64)):
+        if controls.get("allocation_strategy") == "exact_integer_optimizer":
+            from .economy_optimizer import plan_joint_period
+            selected = plan_joint_period(materials_request,[],[],demands,supplier_offers,
+                        controls=controls,procurement_weights=controls.get("procurement_weights"),
+                        existing_orders=existing_orders)
+            plan = dict(selected["procurement"])
+            del plan["result_hash"]
+            plan.update(allocation_strategy="exact_integer_optimizer",
+                        allocation_objective=selected["objective"],
+                        allocation_solver=selected["solver"])
+            return _hash_body(plan)
         return _plan(materials_request, demands, supplier_offers, controls, existing_orders)
 
 
@@ -585,11 +632,11 @@ def derive_procurement_demands(materials_request, rules, *, existing_orders=()):
                 inbound=ZERO
                 for o in existing:
                     if o["demand_id"]==r["id"]:
-                        need(_registry_product(o,registry,opening)==prod and o["status"]=="signed",
+                        need(_registry_product(o,registry,opening)==prod and o["status"] in {"signed","cancelled","defaulted"},
                              "reorder inbound mismatches qualified product")
                         _actual(o["source"],opening)
                         arrival=integer(o["due_period"],"inbound due period")
-                        if period<=arrival<=deadline:
+                        if o["status"]=="signed" and period<=arrival<=deadline:
                             inbound+=num(o["remaining_quantity"],"inbound remainder",positive=True)
                 if free+inbound>trigger:
                     continue

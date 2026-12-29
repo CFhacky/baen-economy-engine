@@ -20,11 +20,33 @@ only, selecting **integer** qualified process batches, not generating orders.
   `current_actual` layer and opening period. C2 orders require individual buyer
   authorization. Net unfilled demand must already account for existing finished
   inventory assigned to this order. Order evidence is checked structurally; the
-  adapter does not authenticate external source systems.
+  adapter does not authenticate external source systems. Optional nonnegative
+  exact decimal `surplus_cap` is the maximum unallocated output for that
+  order; zero restores a hard demand cap. If omitted, the planner permits
+  bounded unavoidable stock surplus smaller than one maximum candidate
+  batch (one exact quantity lattice step less). Zero unfilled demand never
+  authorizes surplus-only manufacturing.
 
 Shared constraints include unreserved input quantity, site labour, recipe/site
-capacity, unfilled demand per order, and opening operating cash less the
+capacity, credited unfilled demand and its bounded unallocated stock surplus per order, and opening operating cash less the
 required hold. No assumption of future receipts or access to research cash.
+When the order admits surplus, each candidate has distinct integral batch
+and credited-quantity columns. A credit cannot exceed that candidate's
+gross output, and total credits cannot exceed confirmed demand. The exact
+difference between gross output and credits is constrained as surplus; it
+remains projected stock rather than a confirmed sale or payment.
+Priority per batch is prorated in exact rational arithmetic only to
+credited units. After maximizing credited utility, the optimizer minimizes
+cost and then batch count, preventing arbitrary zero-cost surplus-only
+batches. The optional cap limits unavoidable output even if equal-valued
+batch recipes yield different surplus. `production_fulfillment` reports
+gross, credited, surplus, cap, and unfilled quantities; `objective_exact`
+reports the numerator / denominator when credited utility may not have a
+terminating decimal (the existing decimal objective is the 64-digit
+projection of that exact rational). In zero-surplus models the original
+batch-only planner and receipt shape are retained. Five units of demand
+with a six-unit batch now credits five and reports one unallocated stock
+unit, rather than returning zero batches.
 Exact decimal rows are integerized by common scaling and GCD reduction. Out of
 range coefficients fail closed; don't silently round small measurements.
 Returned integer counts and all resource totals are checked in Decimal. The
@@ -57,5 +79,20 @@ solver reported success; exact feasibility is checked, but formal global
 optimality is **not independently proven** for arbitrary large models. The
 bounded synthetic oracle enumerates every allocation and compares all three
 public planners on 1,024 seeded random models each in full-profile CI.
-The upstream calls remain in-process; unrelated future native faults are
-not isolated by the solver time limit.
+The three upstream planner call sites now share one dedicated local native
+solver subprocess per Python interpreter. The parent passes the audited
+integerized matrix and bounds over a length-bounded private pipe; the child
+imports the exact pinned SciPy and uses one HiGHS solver thread and a bounded
+BLAS/OpenMP pool. Native optimizer time is limited to 60 seconds, and the
+driver allows a 75-second wall-clock response bound (including model pipe
+write and process startup/import overhead), also bounding the wait for the
+shared worker lock. The parent bounds coefficient count and transfer size
+rather than attempting an unsafe model. An abnormal worker exit, malformed
+response or timeout is a failed solve, not an incumbent or an automatic
+retry. The child is torn down on failure; an explicitly later request can
+start a fresh worker. Parent Decimal checks and material reconciliation still
+apply. The worker has distinct stdin/stdout from GM stdio; launch does not
+require multiprocessing fork or import of a host's main script. Portable
+tests exercise real child death and timeout cleanup, while Linux full-profile
+random exact oracles test all three planners. Native Windows acceptance is
+still required before a live release.

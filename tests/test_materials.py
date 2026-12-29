@@ -107,7 +107,7 @@ class MaterialsTests(unittest.TestCase):
     def test_census_conservation(self):
         e=event("cohort_update",cohort="c",laid=3,hatched=2,matured=2,egg_loss=1,
                 juvenile_loss=1,loss=1,reserve=2)
-        r=request([e]);r["cohorts"]=[cohort()];p=run_materials(r)["periods"][0]["state"]["cohorts"]["c"]
+        r=request([e]);r["cohorts"]=[dict(cohort(),maturity_schedule=[dict(period=1,count=3,source=source(0))])];p=run_materials(r)["periods"][0]["state"]["cohorts"]["c"]
         self.assertEqual((p["adults"],p["eggs"],p["juveniles"]),(11,5,2))
         e["matured"]=4;self.invalid(r)
 

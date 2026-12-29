@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
@@ -47,17 +48,25 @@ class CompactStoreAcceptance(unittest.TestCase):
         self.assertTrue(audit["external_anchor_verified"])
         self.assertFalse(audit["canonical"] or audit["ledger_postable"] or audit["campaign_time_advanced"])
         self.assertEqual(audit["checkpoint"],out["checkpoint"])
+        # Independently check the no-receipts commitment path against the
+        # full public export for every fixture (dice, contracts, fractional
+        # balances, lot changes/ancestry, and cross-batch restoration).
+        compact=store.verify(self.path,anchor(out))
+        self.assertEqual(compact["checkpoint"],audit["checkpoint"])
+        self.assertEqual(compact["periods"],[])
+        self.assertEqual(compact["rolls"],[])
+        self.assertTrue(compact["full_history_replayed"] and compact["external_anchor_verified"])
         return out
 
     def test_dice_recurring_cohort_and_quarantine_continuation_exact(self):
-        rule=dict(id="scheduled",start_period=1,end_period=4,event=harvest(1,"placeholder"))
+        rule=dict(id="scheduled",start_period=2,end_period=4,event=harvest(1,"placeholder"))
         r=request(month(1,[harvest(1,"first")],replay=False),
                   month(2,[event(2,"cohort_hold","hold",replay=False,cohort="colony",held=True,authorization="ward")],replay=False),
                   month(3,[event(3,"cohort_hold","release",replay=False,cohort="colony",held=False,
                                   authorization="ward",independent_assay="assay")],replay=False),
                   month(4,[event(4,"cohort_update","grow",replay=False,cohort="colony",
                                 laid=1,hatched=2,matured=1,egg_loss=0,juvenile_loss=0,loss=1,reserve=3)],replay=False),
-                  replay=False,cohorts=[census(replay=False)],recurring=[rule])
+                  replay=False,cohorts=[dict(census(replay=False),maturity_schedule=[dict(period=4,count=1,source=evidence(0,False))])],recurring=[rule])
         self.compare(r,[1,1,2])
 
     def test_contract_escrow_journals_and_lot_ancestry_exact(self):
@@ -67,6 +76,40 @@ class CompactStoreAcceptance(unittest.TestCase):
                   month(4,[pay(4,"final","20"),event(4,"contract_close","done",
                        contract_id="order",cancel_remaining=True,cancellation_authority="cancel")]))
         self.compare(r,[1,1,1,1])
+
+    def test_explicit_contract_terms_survive_compact_checkpoint(self):
+        r=fixture(month(1,[opened(quantity="2.5",unit_price="3.33",
+                                  grade="G2",release="C1",invoice_rounding="half_even",
+                                  rounding_authority="signed-invoice"),
+                           pay(1,"advance","8.32"),delivery(1,"ship1","1.25")]),
+                  month(2,[delivery(2,"ship2","1.25")]))
+        self.compare(r,[1,1])
+
+    def test_P3_audit_replay_does_not_hold_append_lock(self):
+        from threading import Event, current_thread
+        first=store.initialize(self.path,request(month(1)))
+        started=Event(); proceed=Event()
+        original=store._segment
+        def pause_audit(*args,**kwargs):
+            if current_thread().name.startswith("audit"):
+                started.set()
+                if not proceed.wait(15):
+                    raise AssertionError("audit pause not released")
+            return original(*args,**kwargs)
+        with patch.object(store,"_segment",side_effect=pause_audit):
+            with ThreadPoolExecutor(max_workers=1,thread_name_prefix="audit") as pool:
+                future=pool.submit(store.verify,self.path,anchor(first),include_receipts=True)
+                try:
+                    self.assertTrue(started.wait(5))
+                    # No clock-dependent pause: audit is deliberately stalled
+                    # after the snapshot while a separate writer commits.
+                    second=store.append(self.path,anchor(first),[month(2)])
+                finally:
+                    proceed.set()
+                audit=future.result(timeout=10)
+        self.assertEqual(anchor(audit),anchor(first))
+        self.assertEqual(audit["historical_periods"],1)
+        self.assertEqual(store.verify(self.path,anchor(second))["historical_periods"],2)
 
     def test_replay_transformations_preserve_lots_cash_and_parent_ids(self):
         r=request(month(1,[event(1,"receipt","wire",lot=lot("w","wire","8",p=1)),
@@ -130,7 +173,7 @@ class CompactStoreAcceptance(unittest.TestCase):
             with self.subTest(table=table):
                 path=Path(self.tmp.name)/(table+".sqlite")
                 out=store.initialize(path,request(month(1)))
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db, db:
                     trigger=db.execute("SELECT sql FROM sqlite_master WHERE name=?",
                                        (trigger_name,)).fetchone()[0]
                     db.execute("DROP TRIGGER "+trigger_name)
@@ -204,7 +247,7 @@ class CompactStoreAcceptance(unittest.TestCase):
 
     def test_history_tampering_rejected_on_fast_append_without_replay(self):
         out=store.initialize(self.path,request(month(1),month(2)))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             with self.assertRaises(sqlite3.DatabaseError):
                 db.execute("UPDATE periods SET rolls_hash=? WHERE seq=1",("0"*64,))
             trigger=db.execute("SELECT sql FROM sqlite_master WHERE name='periods_no_update'").fetchone()[0]
@@ -221,7 +264,7 @@ class CompactStoreAcceptance(unittest.TestCase):
 
     def test_internally_rehashed_forged_checkpoint_detected_by_external_anchor_and_audit(self):
         out=store.initialize(self.path,request(month(1)))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             trigger=db.execute("SELECT sql FROM sqlite_master WHERE name='checkpoint_move_forward'").fetchone()[0]
             db.execute("DROP TRIGGER checkpoint_move_forward")
             state=json.loads(db.execute("SELECT state_json FROM checkpoint").fetchone()[0])
@@ -282,7 +325,7 @@ class CompactStoreAcceptance(unittest.TestCase):
         out=store.initialize(self.path,request(month(1)))
         with self.assertRaisesRegex(ValueError,"replace"):
             store.initialize(self.path,request(month(1)))
-        with sqlite3.connect(self.path) as db:db.execute("DROP TRIGGER periods_no_delete")
+        with closing(sqlite3.connect(self.path)) as db, db:db.execute("DROP TRIGGER periods_no_delete")
         with self.assertRaisesRegex(ValueError,"protections"):
             store.verify(self.path,anchor(out))
 

@@ -81,7 +81,7 @@ def run_preview(request: Mapping[str, Any]) -> dict[str, Any]:
         raise EmpireOpsServerError("seed is required")
     if not isinstance(month, str) or not month.strip():
         raise EmpireOpsServerError("month_label is required")
-    if market not in {"unknown", "stable", "boom", "recession"}:
+    if not isinstance(market,str) or market not in {"unknown", "stable", "boom", "recession"}:
         raise EmpireOpsServerError("market_condition must be unknown, stable, boom, or recession")
     if type(vara) is not bool:
         raise EmpireOpsServerError("vara_active must be boolean")
@@ -91,6 +91,7 @@ def run_preview(request: Mapping[str, Any]) -> dict[str, Any]:
         month_label=month,
         market_condition=str(market),
         vara_active=vara,
+        sector_conditions=request.get("sector_conditions"),
     )
     return {
         "schema": "tnp.economy.empire-ops-preview/1",
@@ -215,12 +216,33 @@ class EmpireOpsHandler(BaseHTTPRequestHandler):
         if length < 0 or length > self.server.max_body_bytes:
             raise EmpireOpsServerError("request body is too large")
         raw = self.rfile.read(length)
+        # Pre-scan structural nesting before invoking the JSON decoder; do
+        # not count braces or brackets in quoted JSON strings.
+        depth=0; quoted=False; escaped=False
+        for ch in raw:
+            if quoted:
+                if escaped:escaped=False
+                elif ch==92:escaped=True
+                elif ch==34:quoted=False
+            elif ch==34:quoted=True
+            elif ch in (91,123):
+                depth+=1
+                if depth>64:raise EmpireOpsServerError("request JSON nesting is too deep")
+            elif ch in (93,125):depth-=1
         try:
             value = json.loads(raw.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             raise EmpireOpsServerError("request body must be a JSON object") from exc
         if not isinstance(value, dict):
             raise EmpireOpsServerError("request body must be a JSON object")
+        # Bound nesting independently of interpreter JSON recursion behavior.
+        stack=[(value,0)]
+        while stack:
+            node,depth=stack.pop()
+            if depth>64:
+                raise EmpireOpsServerError("request JSON nesting is too deep")
+            if isinstance(node,dict):stack.extend((child,depth+1) for child in node.values())
+            elif isinstance(node,list):stack.extend((child,depth+1) for child in node)
         return value
 
     def do_GET(self) -> None:
@@ -266,7 +288,12 @@ class EmpireOpsHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "data": payload})
             return
         if path == "/api/runs":
-            self._json(200, {"ok": True, "data": {"runs": self.server.store.list_runs()}})
+            try:
+                runs=self.server.store.list_runs()
+            except EmpireOpsStoreError as exc:
+                self._json_error(409,"saved_run_integrity",str(exc))
+                return
+            self._json(200, {"ok": True, "data": {"runs":runs}})
             return
         if path.startswith("/api/runs/"):
             tail = path[len("/api/runs/"):]

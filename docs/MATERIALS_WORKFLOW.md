@@ -78,9 +78,34 @@ Operations:
   per cohort per period. Cohort hold/release needs authorization and an assay
   for release. Held cohorts cannot be advanced in a preview or harvested through
   a linked rule. Observed census changes during a hold are allowed in replay
-  so mortality is not erased. Real breeding maturation, ecology, diet, sex-specific fecundity, ward
-  checks and location-specific hazards must be independently specified and
-  authorized; this release does not invent them.
+  so mortality is not erased.
+- Coarse preview maturation additionally requires opening cohort
+  `maturity_schedule`: an optional list of unique earliest eligible
+  `{"period": 2, "count": 3, "source": {...}}` tranches. Dates and counts must
+  be exact integers and the summed dated count cannot exceed opening
+  juveniles. For current actual opening cohorts the tranche source must
+  be current actual at the opening checkpoint. The schedule remains in
+  the closing cohort (and compact continuation) with only unconsumed
+  dated counts. Missing/partial schedule means the undated remainder
+  cannot mature in preview; it does not mean the animals are absent.
+  Unallocated juvenile losses conservatively debit earliest dated stock
+  before maturation, so uncertainty cannot overstate eligible survivors.
+  New hatchlings remain undated in this coarse model; use separately
+  qualified autonomous biology for prospective life-cycle tracking, or a
+  freshly reconciled, source-dated opening when available. No event may
+  introduce/amend a maturity schedule. Legacy dated-observation replay
+  without a schedule remains unchanged; run pre-existing preview journals
+  through explicit reconciliation if the calculator fingerprint has changed.
+  The GM bridge additionally requires exact canonical equality with a
+  separately prepared trusted host opening `cohort_maturity` mapping
+  (cohort ID to sorted tranche list, not a value derived from the submitted
+  packet); receipt hashes authenticate source reads, not transcribed claims.
+  Both preflight and direct execution validate the entire coarse cohort
+  horizon before stochastic operations or research callbacks. This only
+  establishes earliest eligibility, not automatic maturation or authority
+  to breed, collect or release protected stock. Real ecology, diet,
+  sex-specific fecundity, ward and location-specific hazards still require
+  independently specified and authorized evidence.
 - reserve, consume, discard, sale, internal_issue: quantity in lot unit.
   Sale records a unique accepted and fully settled contract, buyer and unit
   price. No living/strategic/sealed/quarantined commercial release.
@@ -171,3 +196,65 @@ biology remain gated on verified source models.
 [Independent Beancount](CONTRACT_JOURNAL_VALIDATION.md) validates the contract
 journal with the actual external checker and an exact-cent event chart. This
 is a secondary audit, not a canonical ledger posting.
+
+### Independently prepared GM authority boundary
+
+The GM bridge (`validate_gm_preview`, `evaluate_gm_preview`, and
+`evaluate_gm_timeline`) accepts host-only keyword arguments:
+
+- `trusted_material_authority`: `{"schema":"tnp.gm.material-authority/1",
+  "entries":[{"period":1,"kind":"material_event","record":{...},"source":{...}}]}`.
+  The record is the exact independently admitted caller record, not a hash
+  prepared from that caller's packet. The host evidence is current actual
+  at its documented checkpoint (not after the covered period) and references
+  an independently prepared source role. Missing, forged, extra, duplicated,
+  or stale proof is refused before a callback, solver, or die. A rooted
+  source-read receipt by itself does not authenticate a transcription.
+- `trusted_purchase_events`: exact materials receipt records independently
+  recomputed from signed agreements and complete accepted/paid receipt
+  histories by the trusted procurement-close route. Missing or incomplete
+  purchase identity/cost cannot be relabelled as an unproved free receipt.
+- `trusted_cohort_maturity`: independently prepared exact opening maturity
+  mapping, separate from both the submitted cohort schedule and claimed GM
+  opening. Identical forged dates in both submitted locations still fail.
+
+The controlled record kinds are `material_event`, `production_candidate`,
+`recurring_harvest_rule` (template at first applicable period),
+`biology_arrival`, `biology_hold_release` and `biology_expiry`. The check
+covers every explicit receipt, finite recovery and observed harvest;
+non-purchase observed inputs require current-actual event and lot evidence.
+It also covers every direct discard, reclassification, cash hold release,
+unhold, cohort reserve reduction or adult loss in a cohort with any
+reserved adults (aggregate headcounts cannot identify the victims), and
+all direct use of restricted C2/C3/C4/Q, living or unknown lots. Every
+process, including those using only C0/C1 stock, and every production or
+joint optimizer candidate must carry an exact independently prepared recipe
+record. Direct processes are `material_event`; planner candidates are
+`production_candidate` (the exact event template, before solver-selected
+batch count). Each must declare `yield_limits` for all output units and
+`yield_authority`. The existing per-batch yield checker enforces the limits
+and comparable same-unit mass/loss balance; cross-unit conversions still
+need the host's independently qualified input/output rates and units, not
+an inferred physical equivalence. Packet-provided limits alone never
+constitute authority. The chronological classifier tracks newly created/transferred,
+rejected and recurring lots; unknown identities are never presumed freely
+released. Explicit or recurring coarse harvest forecasts require an exact
+authorized rule, not an alleged observed receipt. The generated outcomes
+are still projections, not current stock. Biology arrivals and site hold
+releases are controlled at their own inputs, including expiry records;
+paid biological arrivals additionally require purchase reconciliation.
+Engine-generated biological production and feeding remain derived from the
+qualified autonomous model, not caller-supplied observed-harvest receipts.
+
+The raw `run_materials`, `run_biology_simulation`, planner and historical
+journal APIs are deterministic calculation/simulation tools: they do not
+discover or authenticate a source or host authority register and must
+never be treated as an independently authorized GM execution. They preserve
+legacy replay hashes and synthetic scenario use. For source-authorized
+campaign-derived projections use the independently prepared GM bridge,
+not a raw calculator result; no API here posts transactions or advances
+campaign time. The GM result includes a host-authority commitment hash when
+proof is supplied, but that hash is not a signature or deployment authority.
+
+Forecast service and sales income remain scenario assumptions in the noncanonical
+preview; they are not independently authorized posted cash receipts.

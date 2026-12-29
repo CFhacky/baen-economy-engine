@@ -82,11 +82,19 @@ new actual checkpoint; hashes alone are not source authentication.
 Exact opening and projected accounts, usable stock, source-bound material
 receipts, optional biology/procurement/production projections, contract
 audits, cash delta and result hash. No canonical effects, posting or writes.
-A separate GM phase may simulate authorized research from this *projected*
-close in the same receipt, never adopt it as a canonical opening. For research
-events interleaved within a month or multiple months, split at separately
-authorized closes; do not pre-spend future operating profits or silently
-move the research clock. No automatic promotion of forecasts to actual state.
+A separate GM phase may simulate authorized research from the *projected*
+close in the same receipt, never adopt it as a canonical opening. Both preview
+and timeline APIs also support an optional trusted `before_open` callback
+(not a caller packet field). The host runs events from the actual opening day
+through the day before the first close using only sourced opening research
+or project escrow cash. The underlying materials request and its opening
+source/hash remain intact: the explicit `opening_research` adjustment contains
+the original cash and projected post-research cash, and is included in the
+opening parent hash. The combined preview reports original-opening accounts
+and total cash delta inclusive of opening research, not two overlapping
+debits. A callback cannot create/release funds or change commercial accounts.
+Forecasts remain noncanonical. One-shot mode cannot interleave research
+between commercial closes; use the chronological driver instead.
 
 Standalone acceptance tests: `PYTHONPATH=src python -m unittest discover -s tests -p test_gm_preview.py -v`.
 The complete public CI includes independent product and journal verification;
@@ -106,7 +114,9 @@ funds, release an existing commitment back into uncommitted research, spend
 operating/restricted/advance accounts, or mutate material stock. The next
 commercial sweep sees the resulting research balances. `research_checkpoints`
 and `after_close_research` disclose before/after cash, and hash-bound period
-receipts preserve parent continuity. Ordinary material requests and store
+receipts preserve parent continuity. The optional opening research segment
+also precedes every commercial close and is counted exactly once; a close-day
+research action still runs only after that close. Ordinary material requests and store
 replay hashes remain unchanged. Timeline receipts are non-postable and are
 reproducible only with the original private GM driver, not as stand-alone
 materials journal requests.
@@ -151,8 +161,10 @@ deterministic evaluation path until a genuine dice boundary. A validation
 error propagates with its real reason; the boolean return indicates whether
 the deterministic path completed (true) or reached a dice boundary (false).
 It neither samples dice nor publishes a projection. Optional trusted
-`after_close` and `after_preview` callbacks may validate the GM's own
-deterministic continuation. They must be side-effect-free. Conditions whose
+`before_open`, `after_close` and `after_preview` callbacks may validate the
+GM's own deterministic continuation. Independent static validation and
+reconciliation of original opening accounts and stock occur before invoking
+the trusted opening segment. They must be side-effect-free. Conditions whose
 truth depends on a stochastic outcome are checked only in the separately
 reserved execution; a successful preflight is not a guarantee of execution
 success or an approval.

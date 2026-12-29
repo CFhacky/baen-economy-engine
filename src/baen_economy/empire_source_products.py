@@ -1104,9 +1104,9 @@ def _map_mesa(
     for row in complications:
         events.append(
             MesaProductEvent(
-                3,
+                {"sector":1,"base":3,"neglect":4}.get(row.get("phase"),3),
                 _severity_priority(_severity_for_optional(row.get("final_outcome"))),
-                f"entity:{row['source_record_id']}",
+                f"{ {'sector':'sector-event','neglect':'neglect'}.get(row.get('phase'),'entity') }:{row['source_record_id']}",
                 {
                     "kind": "entity-complication",
                     "entity": row["entity"],

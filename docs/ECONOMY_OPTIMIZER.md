@@ -24,8 +24,8 @@ No future observation is promoted to a current source.
 
 `procurement_weights` must explicitly provide a positive utility per quantity
 unit for every procurement demand ID. These weights must use the **same
-comparable scale as production priority_per_batch**. Unlike the standalone
-procurement priority/deadline greedy allocator, the joint model permits explicit
+comparable scale as production priority_per_batch (prorated to credited units where surplus is possible)**. Unlike the dependency-free standalone procurement
+priority/deadline greedy allocator, the joint model permits explicit
 cross-demand tradeoffs using these comparable utilities. Do not compare kilograms,
 head counts or monetary amounts as interchangeable raw quantities; set a justified
 relative utility. Strategic mandates outside tradeoff scope belong in protected
@@ -37,7 +37,14 @@ confirmed quantity must match. Each pair shares one fulfillment cap, so external
 purchasing, direct stock allocation and manufacturing cannot each satisfy the
 same order independently. The net cap also includes outstanding signed purchases
 even if those will be late. For an equal utility per finished quantity, the
-secondary objective chooses the cheaper feasible mix.
+secondary objective chooses the cheaper feasible mix. Gross output in a
+whole production batch is not itself a fulfillment claim: separate credited
+units share the cap with sourcing and the exact surplus remains stock.
+The same default bounded surplus policy and optional `surplus_cap` as
+`plan_production` apply. In surplus-enabled cases, after utility and cost
+have been fixed, batch count is minimized, and `production_fulfillment`
+and `objective_exact` distinguish gross quantity, credited quantity and the
+exact rational utility from any rounded display decimal.
 
 The model maximizes supplied utility, then minimizes combined manufacturing
 cost and purchase commitments without reducing the achieved primary utility.

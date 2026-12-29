@@ -46,6 +46,7 @@ def _safe_request(request: Mapping[str, Any], result: Mapping[str, Any]) -> dict
         "vara_active": bool(request.get("vara_active", False)),
         "seed_fingerprint": result.get("seed_fingerprint"),
         "raw_seed_persisted": False,
+        **({"sector_conditions":result["sector_conditions"]} if "sector_conditions" in result else {}),
     }
 
 
@@ -128,37 +129,41 @@ class EmpireOpsStore:
         }
         manifest_hash = canonical_hash(payload_for_hash)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        with self._lock:
-            existing = self._db.execute(
-                "SELECT * FROM runs WHERE run_id=?",
-                (identifier,),
-            ).fetchone()
-            if existing is not None:
-                if existing["manifest_hash"] != manifest_hash:
-                    raise EmpireOpsStoreError(
-                        f"run_id {identifier!r} already exists with different content"
-                    )
-                return {**self._row(existing), "replayed_existing_save": True}
-            self._db.execute(
-                """
-                INSERT INTO runs(
-                    run_id,created_at,label,request_json,result_json,report_md,manifest_hash
-                ) VALUES(?,?,?,?,?,?,?)
-                """,
-                (
-                    identifier,
-                    now,
-                    label.strip(),
-                    _json_text(safe_request),
-                    _json_text(result_copy),
-                    report,
-                    manifest_hash,
-                ),
-            )
-            self._db.commit()
-            row = self._db.execute("SELECT * FROM runs WHERE run_id=?", (identifier,)).fetchone()
-            assert row is not None
-            return {**self._row(row), "replayed_existing_save": False}
+        try:
+            with self._lock, self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                existing = self._db.execute(
+                    "SELECT * FROM runs WHERE run_id=?",
+                    (identifier,),
+                ).fetchone()
+                if existing is not None:
+                    verified=self._row(existing)
+                    if verified["manifest_hash"] != manifest_hash:
+                        raise EmpireOpsStoreError(
+                            f"run_id {identifier!r} already exists with different content"
+                        )
+                    return {**verified, "replayed_existing_save": True}
+                self._db.execute(
+                    """
+                    INSERT INTO runs(
+                        run_id,created_at,label,request_json,result_json,report_md,manifest_hash
+                    ) VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (
+                        identifier,
+                        now,
+                        label.strip(),
+                        _json_text(safe_request),
+                        _json_text(result_copy),
+                        report,
+                        manifest_hash,
+                    ),
+                )
+                row = self._db.execute("SELECT * FROM runs WHERE run_id=?", (identifier,)).fetchone()
+                assert row is not None
+                return {**self._row(row), "replayed_existing_save": False}
+        except sqlite3.Error as exc:
+            raise EmpireOpsStoreError("saved run store is busy or unavailable") from exc
 
     def list_runs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -166,14 +171,8 @@ class EmpireOpsStore:
                 "SELECT * FROM runs ORDER BY created_at DESC, run_id DESC"
             ).fetchall()
         return [
-            {
-                "run_id": row["run_id"],
-                "created_at": row["created_at"],
-                "label": row["label"],
-                "manifest_hash": row["manifest_hash"],
-                "summary": _summary(json.loads(row["result_json"])),
-            }
-            for row in rows
+            {k:verified[k] for k in ("run_id","created_at","label","manifest_hash","summary")}
+            for verified in map(self._row,rows)
         ]
 
     def get(self, run_id: object) -> dict[str, Any]:
@@ -185,15 +184,25 @@ class EmpireOpsStore:
         return self._row(row)
 
     def _row(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            request=json.loads(row["request_json"]); result=json.loads(row["result_json"])
+            if type(request) is not dict or type(result) is not dict:
+                raise ValueError("invalid saved object")
+            actual=canonical_hash({"run_id":row["run_id"],"label":row["label"],"request":request,
+                                   "result":result,"report":row["report_md"]})
+        except (ValueError,TypeError,RecursionError) as exc:
+            raise EmpireOpsStoreError("saved run manifest cannot be verified") from exc
+        if actual!=row["manifest_hash"]:
+            raise EmpireOpsStoreError("saved run manifest mismatch")
         return {
             "run_id": row["run_id"],
             "created_at": row["created_at"],
             "label": row["label"],
-            "request": json.loads(row["request_json"]),
-            "result": json.loads(row["result_json"]),
+            "request": request,
+            "result": result,
             "report": row["report_md"],
             "manifest_hash": row["manifest_hash"],
-            "summary": _summary(json.loads(row["result_json"])),
+            "summary": _summary(result),
         }
 
     def compare(self, left: object, right: object) -> dict[str, Any]:
