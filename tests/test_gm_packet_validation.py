@@ -9,8 +9,8 @@ from test_gm_preview import fixture, combined_fixture, SOURCES, SEED, src
 
 
 class PacketValidationTests(unittest.TestCase):
-    def validate(self,p,o):
-        return validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o)
+    def validate(self,p,o,**kw):
+        return validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o,**kw)
 
     def test_valid_and_review_errors(self):
         p,o=fixture();before=copy.deepcopy((p,o))
@@ -30,17 +30,24 @@ class PacketValidationTests(unittest.TestCase):
         m=p["materials"]
         m["cohorts"]=[dict(id="herd",site="workshop",owner="farm",adults=1,reserve=0,eggs=0,juveniles=0,held=False,source=src())]
         lot=copy.deepcopy(m["opening_lots"][0]);lot.update(id="harvest",quantity="0",reserved="0",source=src(1))
-        m["periods"][0]["events"].insert(0,dict(id="collection",op="harvest_rule",source=src(1),
-            cohort="herd",target=30,collections=1,per_adult="1",factor_base="1",factor_step="1",failure_factor="1",lot=lot))
+        # The synthetic host establishes the exact husbandry rule before
+        # accepting a separate copy into the submitted plan.
+        permitted=dict(id="collection",op="harvest_rule",source=src(1),
+            cohort="herd",target=30,collections=1,per_adult="1",factor_base="1",factor_step="1",failure_factor="1",lot=lot)
+        authority=dict(schema="tnp.gm.material-authority/1",entries=[
+            dict(period=1,kind="material_event",record=permitted,source=src())])
+        m["periods"][0]["events"].insert(0,copy.deepcopy(permitted))
         before=copy.deepcopy(p)
         with patch.object(operator_dice.hmac,"new",side_effect=AssertionError("preflight sampled")):
-            self.assertFalse(self.validate(p,o))
+            self.assertFalse(self.validate(p,o,trusted_material_authority=authority))
             m["periods"][0]["events"][1]["op"]="salle"
-            with self.assertRaisesRegex(ValueError,"unknown material operation"):self.validate(p,o)
+            with self.assertRaisesRegex(ValueError,"unknown material operation"):
+                self.validate(p,o,trusted_material_authority=authority)
         self.assertEqual(before["materials"]["periods"][0]["events"][0],m["periods"][0]["events"][0])
         # Context-local barrier is reset; real execution still samples.
         m["periods"][0]["events"][1]["op"]="sale"
-        out=evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o)
+        out=evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,
+                                trusted_material_authority=authority)
         self.assertTrue(out["materials"]["rolls"])
 
     def test_independent_procurement_validated_before_biology(self):
