@@ -102,7 +102,8 @@ def _research_cash(cash,mapping,accounts):
     return c
 
 
-def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, before_open=None):
+def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, before_open=None, *,
+              trusted_material_authority=None, trusted_purchase_events=None, trusted_cohort_maturity=None):
     _fields(packet, {"schema","materials","account_map","inventory_map","period_ends",
                      "source_receipts","approval","audit"},
             {"biology","procurement","production","joint","research_timeline"})
@@ -134,11 +135,18 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, befor
         _source(r[key], allowed_sources, opening, require_actual=True)
     for key in ("opening_lots","cohorts","registry"):
         _source_tree(r[key], allowed_sources, opening, require_actual=True)
+    from .material_authority import check_material_authority
+    check_material_authority(packet,allowed_sources,trusted_material_authority,
+                             trusted_purchase_events=trusted_purchase_events)
     # The private GM opening, not an agent's packet, binds exact dated pending
     # cohort counts and dates. Source-receipt IDs alone do not attest values.
     cohort_opening=parse_cohorts(r["cohorts"],opening,"preview")
     scheduled={cid:c["maturity_schedule"] for cid,c in cohort_opening.items() if "maturity_schedule" in c}
     trusted=gm_opening.get("cohort_maturity",{})
+    independent={} if trusted_cohort_maturity is None else trusted_cohort_maturity
+    need(type(independent) is dict and type(trusted) is dict and
+         canonical_hash(independent)==canonical_hash(trusted),
+         "GM cohort maturity schedule differs from independently prepared host opening")
     need(type(trusted) is dict and canonical_hash(trusted)==canonical_hash(scheduled),
          "GM cohort maturity schedule differs from independently prepared opening")
     # Run this on both preflight and direct evaluation before a stochastic
@@ -454,6 +462,11 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, befor
             "biology_adjudication_required":bool(biology and any(p.get("requires_adjudication") for p in biology["periods"])),
             "cash_delta_minor":sum(ca.values())-sum(oa.values()),
             "canonical":False,"campaign_time_advanced":False,"postable":False,"writes":0}
+    if any(x is not None for x in (trusted_material_authority,trusted_purchase_events,trusted_cohort_maturity)):
+        report["host_authority_hash"]=canonical_hash({
+            "material_authority":trusted_material_authority,
+            "purchase_events":trusted_purchase_events,
+            "cohort_maturity":trusted_cohort_maturity})
     if opening_research is not None:
         report["opening_research"]=opening_research
     if joint is not None:
@@ -466,7 +479,8 @@ def _evaluate(packet, allowed_sources, seed, gm_opening, after_close=None, befor
     return report
 
 
-def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None, after_preview=None, before_open=None):
+def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None, after_preview=None, before_open=None,
+                        trusted_material_authority=None, trusted_purchase_events=None, trusted_cohort_maturity=None):
     """Validate the opening, input-only checks, and dice-free execution prefix.
 
     No private seed is generated or accepted. The constant placeholder is
@@ -482,7 +496,9 @@ def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None
     try:
         with localcontext(Context(prec=64)):
             try:
-                result=_evaluate(packet,allowed_sources,"0"*64,gm_opening,after_close,before_open)
+                result=_evaluate(packet,allowed_sources,"0"*64,gm_opening,after_close,before_open,
+                                 trusted_material_authority=trusted_material_authority, trusted_purchase_events=trusted_purchase_events,
+                                 trusted_cohort_maturity=trusted_cohort_maturity)
                 if after_preview is not None:
                     need(callable(after_preview),"trusted deterministic preview callback required")
                     after_preview(result)
@@ -493,17 +509,21 @@ def validate_gm_preview(packet, *, allowed_sources, gm_opening, after_close=None
         VALIDATING.reset(token)
 
 
-def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening, before_open=None):
+def evaluate_gm_preview(packet, *, allowed_sources, seed, gm_opening, before_open=None,
+                        trusted_material_authority=None, trusted_purchase_events=None, trusted_cohort_maturity=None):
     """Return a projection for an authorized GM research phase, never canon.
 
     An optional trusted host opening callback can consume opening research
     funds before the first commercial close, never prospective profits.
     """
     with localcontext(Context(prec=64)):
-        return _evaluate(packet,allowed_sources,seed,gm_opening,before_open=before_open)
+        return _evaluate(packet,allowed_sources,seed,gm_opening,before_open=before_open,
+                         trusted_material_authority=trusted_material_authority, trusted_purchase_events=trusted_purchase_events,
+                         trusted_cohort_maturity=trusted_cohort_maturity)
 
 
-def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_close, before_open=None):
+def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_close, before_open=None,
+                         trusted_material_authority=None, trusted_purchase_events=None, trusted_cohort_maturity=None):
     """Run explicitly opted-in chronological research using a trusted host hook.
 
     Only plain checkpoint views cross the seam. The hook returns minor-unit
@@ -511,10 +531,13 @@ def evaluate_gm_timeline(packet, *, allowed_sources, seed, gm_opening, after_clo
     non-posting output is not a stand-alone materials-store replay request.
     """
     with localcontext(Context(prec=64)):
-        return _evaluate(packet,allowed_sources,seed,gm_opening,after_close,before_open)
+        return _evaluate(packet,allowed_sources,seed,gm_opening,after_close,before_open,
+                         trusted_material_authority=trusted_material_authority, trusted_purchase_events=trusted_purchase_events,
+                         trusted_cohort_maturity=trusted_cohort_maturity)
 
 
-def evaluate_gm_industrial_advisory(packet, scenario, *, allowed_sources, seed, gm_opening, forecast_approval):
+def evaluate_gm_industrial_advisory(packet, scenario, *, allowed_sources, seed, gm_opening, forecast_approval,
+                                    trusted_cohort_maturity=None):
     """Trusted-host forecast from a reconciled GM opening, independently of play.
 
     The output deliberately has no projected GM closing account/inventory
@@ -530,7 +553,7 @@ def evaluate_gm_industrial_advisory(packet, scenario, *, allowed_sources, seed, 
         r=packet["materials"]
         need(len(r["periods"])==1 and not r["periods"][0]["events"] and not r.get("recurring"),
              "industrial advisory requires one empty opening-check period and no concurrent operations")
-        opening=_evaluate(packet,allowed_sources,seed,gm_opening)
+        opening=_evaluate(packet,allowed_sources,seed,gm_opening,trusted_cohort_maturity=trusted_cohort_maturity)
         _source_tree(scenario,allowed_sources,r["opening_period"])
         from .industrial_schedule import plan_industrial_schedule
         inputs=deepcopy(r);inputs["seed"]=seed

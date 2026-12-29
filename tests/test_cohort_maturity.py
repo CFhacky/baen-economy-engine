@@ -97,16 +97,20 @@ class CohortMaturityTests(unittest.TestCase):
     def test_gm_trusted_map_exact_and_date_rejects_before_callback(self):
         p,o=gm(update(1,1),schedule=[(2,2)])
         for entrypoint in (validate_gm_preview,evaluate_gm_preview):
-            kwargs={} if entrypoint==validate_gm_preview else {"seed":SEED}
+            kwargs={"trusted_cohort_maturity":deepcopy(o["cohort_maturity"])}
+            if entrypoint!=validate_gm_preview: kwargs["seed"]=SEED
             with self.subTest(entrypoint=entrypoint.__name__),self.assertRaisesRegex(ValueError,"source-dated eligible"):
                 entrypoint(p,allowed_sources=SOURCES,gm_opening=o,
                            before_open=lambda _: self.fail("research callback reached"),**kwargs)
         p["materials"]["cohorts"][0]["maturity_schedule"][0]["period"]=1
         with self.assertRaisesRegex(ValueError,"independently prepared"):
-            evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o)
+            evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,
+                                trusted_cohort_maturity=deepcopy(o.get("cohort_maturity",{})))
         p,o=gm(None,update(2,2),schedule=[(2,2)])
-        self.assertTrue(validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o))
-        result=evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o)
+        self.assertTrue(validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o,
+                                                 trusted_cohort_maturity=deepcopy(o.get("cohort_maturity",{}))))
+        result=evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,
+                                trusted_cohort_maturity=deepcopy(o.get("cohort_maturity",{})))
         self.assertEqual(result["materials"]["periods"][-1]["state"]["cohorts"]["colony"]["adults"],14)
         self.assertFalse(result["canonical"]);self.assertFalse(result["postable"])
 
@@ -114,12 +118,26 @@ class CohortMaturityTests(unittest.TestCase):
         p,o=gm(update(1,1),schedule=[(1,1)])
         del o["cohort_maturity"]
         with self.assertRaisesRegex(ValueError,"independently prepared"):
-            validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o)
+            validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o,
+                                                 trusted_cohort_maturity=deepcopy(o.get("cohort_maturity",{})))
         p,o=gm(update(1,1),schedule=[(1,1)])
         p["materials"]["cohorts"][0]["maturity_schedule"][0]["source"]["authority"]="projection"
         o["cohort_maturity"]=deepcopy({"colony":p["materials"]["cohorts"][0]["maturity_schedule"]})
         with self.assertRaisesRegex(ValueError,"current actual"):
-            validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o)
+            validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o,
+                                                 trusted_cohort_maturity=deepcopy(o.get("cohort_maturity",{})))
+
+    def test_both_sides_forged_rejected_by_independent_host_map(self):
+        p,o=gm(update(1,1),schedule=[(2,2)])
+        independent=deepcopy(o["cohort_maturity"])
+        p["materials"]["cohorts"][0]["maturity_schedule"][0]["period"]=1
+        o["cohort_maturity"]["colony"][0]["period"]=1
+        for fn in (validate_gm_preview,evaluate_gm_preview):
+            kw={"seed":SEED} if fn==evaluate_gm_preview else {}
+            with self.assertRaisesRegex(ValueError,"independently prepared host"):
+                fn(p,allowed_sources=SOURCES,gm_opening=o,trusted_cohort_maturity=independent,**kw)
+            with self.assertRaisesRegex(ValueError,"independently prepared host"):
+                fn(p,allowed_sources=SOURCES,gm_opening=o,**kw)
 
     def test_compact_resume_spent_tranche_is_not_reused(self):
         from tempfile import TemporaryDirectory

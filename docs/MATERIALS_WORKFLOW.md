@@ -196,3 +196,53 @@ biology remain gated on verified source models.
 [Independent Beancount](CONTRACT_JOURNAL_VALIDATION.md) validates the contract
 journal with the actual external checker and an exact-cent event chart. This
 is a secondary audit, not a canonical ledger posting.
+
+### Independently prepared GM authority boundary
+
+The GM bridge (`validate_gm_preview`, `evaluate_gm_preview`, and
+`evaluate_gm_timeline`) accepts host-only keyword arguments:
+
+- `trusted_material_authority`: `{"schema":"tnp.gm.material-authority/1",
+  "entries":[{"period":1,"kind":"material_event","record":{...},"source":{...}}]}`.
+  The record is the exact independently admitted caller record, not a hash
+  prepared from that caller's packet. The host evidence is current actual
+  at its documented checkpoint (not after the covered period) and references
+  an independently prepared source role. Missing, forged, extra, duplicated,
+  or stale proof is refused before a callback, solver, or die. A rooted
+  source-read receipt by itself does not authenticate a transcription.
+- `trusted_purchase_events`: exact materials receipt records independently
+  recomputed from signed agreements and complete accepted/paid receipt
+  histories by the trusted procurement-close route. Missing or incomplete
+  purchase identity/cost cannot be relabelled as an unproved free receipt.
+- `trusted_cohort_maturity`: independently prepared exact opening maturity
+  mapping, separate from both the submitted cohort schedule and claimed GM
+  opening. Identical forged dates in both submitted locations still fail.
+
+The controlled record kinds are `material_event`, `production_candidate`,
+`recurring_harvest_rule` (template at first applicable period),
+`biology_arrival`, `biology_hold_release` and `biology_expiry`. The check
+covers every explicit receipt, finite recovery and observed harvest;
+non-purchase observed inputs require current-actual event and lot evidence.
+It also covers every direct discard, reclassification, cash hold release,
+unhold, cohort reserve reduction or adult loss in a cohort with any
+reserved adults (aggregate headcounts cannot identify the victims), and
+all direct or optimizer-candidate use of restricted C2/C3/C4/Q, living or
+unknown lots. The chronological classifier tracks newly created/transferred,
+rejected and recurring lots; unknown identities are never presumed freely
+released. Explicit or recurring coarse harvest forecasts require an exact
+authorized rule, not an alleged observed receipt. The generated outcomes
+are still projections, not current stock. Biology arrivals and site hold
+releases are controlled at their own inputs, including expiry records;
+paid biological arrivals additionally require purchase reconciliation.
+Engine-generated biological production and feeding remain derived from the
+qualified autonomous model, not caller-supplied observed-harvest receipts.
+
+The raw `run_materials`, `run_biology_simulation`, planner and historical
+journal APIs are deterministic calculation/simulation tools: they do not
+discover or authenticate a source or host authority register and must
+never be treated as an independently authorized GM execution. They preserve
+legacy replay hashes and synthetic scenario use. For source-authorized
+campaign-derived projections use the independently prepared GM bridge,
+not a raw calculator result; no API here posts transactions or advances
+campaign time. The GM result includes a host-authority commitment hash when
+proof is supplied, but that hash is not a signature or deployment authority.
