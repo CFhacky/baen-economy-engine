@@ -8,7 +8,7 @@ boundary before any GM callback, stochastic operation or engine execution.
 """
 from collections import Counter
 
-from .materials import integer, label, money, need, num
+from .materials import integer, label, money, need, num, process_yield
 from .operator_codec import canonical_hash
 
 SCHEMA = "tnp.gm.material-authority/1"
@@ -25,6 +25,19 @@ def is_purchase_receipt(e):
     return bool({"purchase_id","supplier","agreement","unit_price","payment_receipt",
                  "delivery_receipt","quality_receipt"} & set(e) or
                 money(e.get("cost","0"),"receipt cost")>0)
+
+
+def _bounded_process(e):
+    """A qualified GM recipe always declares output-unit bounds.
+
+    The host's exact independently admitted event binds the actual input
+    and output rates, units, labor and capacity—including conversions for
+    which a physical same-unit mass balance cannot be inferred.
+    """
+    need(e.get("op")=="process","GM production candidate must be a process")
+    need("yield_limits" in e,"GM process requires explicit yield limits")
+    need(e["inputs"] and e["outputs"],"recipe requires inputs and outputs")
+    process_yield(e)
 
 
 def _scan(packet):
@@ -100,7 +113,10 @@ def _scan(packet):
                     hit=new<reserve or bool(loss and reserve)
                     pop[e["cohort"]]=(adults+mature-loss,new)
             elif op=="process":
-                hit="release_authorization" in e or any(controlled(x["id"]) for x in e["inputs"])
+                # Even freely released inputs cannot authorize a caller to
+                # invent a new production yield or cross-unit conversion.
+                _bounded_process(e)
+                hit=True
             if hit: found.append((period,"material_event",e))
             if op=="transfer":
                 learn(e["new_lot_id"],lots.get(e["lot_id"],("Q",True)))
@@ -121,18 +137,15 @@ def _scan(packet):
             if start<=period<=end:
                 lot=rule["event"]["lot"]
                 remember(dict(lot,id=f'{label(rule["id"])}:{period}:lot'))
-    # Alternatives must all be independently authorized before a solver can
-    # select a quantity. Its exact validated candidate (including batch cap,
-    # parent lots, release/assay) is the authorized maximum—not a blank check.
-    # Candidates are limited to independently opened stock by the planners.
-    opening_lots={l["id"]:(l["release"],l["living"]) for l in m["opening_lots"]}
+    # Every alternative must be independently authorized before a solver can
+    # select a quantity. Its exact event template (including batch cap,
+    # parent lots, yield bounds and release/assay) is the permitted recipe,
+    # even if it uses only ordinary C0/C1 stock.
     for key,name in (("production","candidates"),("joint","production_candidates")):
         for row in _rows(packet.get(key,{}).get(name,[]),"production candidates"):
             e=row["event"]
-            if ("release_authorization" in e or
-                any(opening_lots.get(x["id"],("Q",True))[0] not in {"C0","C1"} or
-                    opening_lots.get(x["id"],("Q",True))[1] is not False for x in e["inputs"])):
-                found.append((opening+1,"production_candidate",e))
+            _bounded_process(e)
+            found.append((opening+1,"production_candidate",e))
     return found,purchases
 
 

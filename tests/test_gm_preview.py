@@ -39,8 +39,15 @@ def fixture():
                  cohorts={}, contracts={}, authorizations=["manager"])
     return packet,opening
 
-def run(p,o):
-    return evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o)
+def run(p,o,**kw):
+    return evaluate_gm_preview(p,allowed_sources=SOURCES,seed=SEED,gm_opening=o,**kw)
+
+def recipe_authority(*events):
+    # The fixture host supplies selected recipe events before the submitted
+    # candidates are copied into the GM packet.
+    return dict(schema="tnp.gm.material-authority/1",entries=[
+        dict(period=1,kind="production_candidate",record=copy.deepcopy(e),source=src())
+        for e in events])
 
 def combined_fixture():
     from test_biology_simulation import req, period, policy, family
@@ -220,15 +227,17 @@ class GMPreviewTests(unittest.TestCase):
         p,o=fixture()
         c=candidate("weave","finished","1","1","1",cost="2")
         c["event"]["source"]=src(1); c["event"]["outputs"][0]["lot"]["source"]=src(1)
+        c["event"].update(yield_limits={"g":"1"},yield_authority="qualified-fixture-recipe",losses={"g":"0"})
+        authority=recipe_authority(c["event"])
         d=order("weave","finished");d["source"]=src()
-        p["production"]={"candidates":[c],"demand":[d]}
+        p["production"]={"candidates":[copy.deepcopy(c)],"demand":[d]}
         p["materials"]["registry"].append(dict(family="finished",status="qualified",source=src(),
              qualification="fixture",sites=["workshop"],owners=["farm"],units=["g"],
              flows=["FG"],grades=["G2"],releases=["C1"]))
         p["inventory_map"].append(dict(owner="farm",site="workshop",family="finished",unit="g",
              grade="G2",release="C1",item="finished",units_per_quantity="10",source=src()))
         o["inventory"]["finished"]=0
-        result=run(p,o)
+        result=run(p,o,trusted_material_authority=authority)
         self.assertEqual(result["production"]["planned_batches"],{"weave":4})
         self.assertEqual(result["projected_inventory"],{"fibres":0,"finished":40})
         self.assertNotIn("request",result["production"])
@@ -297,9 +306,6 @@ class GMPreviewTests(unittest.TestCase):
         p,o=fixture();r,cs,ds=scenario();r["seed"]=None
         p["materials"]=r;o["inventory"]={"fibres":60,"cloth":0}
         p["inventory_map"].append(dict(p["inventory_map"][0],family="cloth",item="cloth"))
-        p["joint"]=dict(production_candidates=cs,production_demand=ds,
-            procurement_demands=[demand(quantity="6")],supplier_offers=[quote(unit_price="3",concession_prices={})],
-            controls=controls(),procurement_weights={"d":"2"})
         def bind(node):
             if type(node) is dict:
                 if "source_id" in node:node.update(src(node["period"]))
@@ -307,8 +313,14 @@ class GMPreviewTests(unittest.TestCase):
                     for v in node.values():bind(v)
             elif type(node) is list:
                 for v in node:bind(v)
+        bind(cs)
+        cs[0]["event"].update(yield_limits={"g":"1"},yield_authority="qualified-fixture-recipe",losses={"g":"1"})
+        authority=recipe_authority(*(c["event"] for c in cs))
+        p["joint"]=dict(production_candidates=copy.deepcopy(cs),production_demand=ds,
+            procurement_demands=[demand(quantity="6")],supplier_offers=[quote(unit_price="3",concession_prices={})],
+            controls=controls(),procurement_weights={"d":"2"})
         bind(p)
-        result=run(p,o)
+        result=run(p,o,trusted_material_authority=authority)
         self.assertEqual(result["joint"]["planned_batches"],{"cloth-order":3})
         self.assertEqual(result["projected_inventory"],{"fibres":0,"cloth":30})
         self.assertEqual(result["projected_accounts"]["operating"],9400)

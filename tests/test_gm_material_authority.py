@@ -47,9 +47,9 @@ class MaterialAuthorityTests(unittest.TestCase):
         # Both entrypoints must refuse before opening research callback. This
         # is also before any actual native GM seed is needed.
         def forbidden(_): self.fail("opening research callback reached")
-        with self.assertRaisesRegex(ValueError,"host authority|host-prepared|procurement close|current actual"):
+        with self.assertRaisesRegex(ValueError,"host authority|host-prepared|procurement close|current actual|explicit yield limits|recipe yield exceeds|do not balance"):
             validate_gm_preview(p,allowed_sources=SOURCES,gm_opening=o,before_open=forbidden,**kw)
-        with self.assertRaisesRegex(ValueError,"host authority|host-prepared|procurement close|current actual"):
+        with self.assertRaisesRegex(ValueError,"host authority|host-prepared|procurement close|current actual|explicit yield limits|recipe yield exceeds|do not balance"):
             self.run_gm(p,o,before_open=forbidden,**kw)
 
     def test_free_stock_must_be_independently_admitted(self):
@@ -204,11 +204,74 @@ class MaterialAuthorityTests(unittest.TestCase):
         b["periods"][0]["hold_releases"]=[release];self.reject(p,o)
         self.assertIn((1,"biology_hold_release",release),controlled_records(p))
 
+    def manufacture(self, output_unit="g"):
+        p,o=base()
+        m=p["materials"]
+        m["registry"][0]["flows"].append("PR")
+        lot=deepcopy(m["opening_lots"][0])
+        lot.update(id="made",quantity="0",reserved="0",unit=output_unit,
+                   flow="PR",renewable=False,source=src(1))
+        if output_unit!="g":
+            m["registry"][0]["units"].append(output_unit)
+            p["inventory_map"].append(dict(p["inventory_map"][0],unit=output_unit,item="made"))
+            o["inventory"]["made"]=0
+        e=event("process",recipe="fixture-recipe",qualification="qualified-fixture",
+                site="workshop",batches="1",batch_cap="1",labor_per_batch="1",
+                labor_available="1",cost="0",
+                inputs=[dict(id="a",unit="g",per_batch="1")],
+                outputs=[dict(lot=lot,per_batch="0.5" if output_unit=="g" else "1")],
+                yield_limits={output_unit:"0.5" if output_unit=="g" else "1"},
+                yield_authority="fixture-qualified-yield",
+                losses={"g":"0.5"} if output_unit=="g" else {})
+        return p,o,e
+
+    def test_every_process_requires_independently_qualified_bounded_recipe(self):
+        # The fixture host supplies the exact admitted recipe before the
+        # submitted plan is prepared, including cross-unit conversion.
+        for unit in ("g","piece"):
+            p,o,permitted=self.manufacture(unit)
+            host=proof((1,"material_event",permitted))
+            submitted=deepcopy(permitted)
+            p["materials"]["periods"][0]["events"]=[submitted]
+            self.reject(p,o)
+            out=self.run_gm(p,o,trusted_material_authority=host)
+            self.assertEqual(out["projected_inventory"],{"fibres":75} if unit=="g"
+                             else {"fibres":70,"made":10})
+            self.assertFalse(out["canonical"] or out["postable"])
+            submitted.pop("yield_limits")
+            self.reject(p,o,trusted_material_authority=host)
+            submitted["yield_limits"]={unit:"1000000"}
+            submitted["outputs"][0]["per_batch"]="1000000"
+            # Even a caller-supplied massive bound is not authority.
+            self.reject(p,o)
+            self.reject(p,o,trusted_material_authority=host)
+            if unit=="g":
+                # A purported host limit cannot waive comparable mass balance.
+                self.reject(p,o,trusted_material_authority=proof((1,"material_event",submitted)))
+
+    def test_every_candidate_requires_recipe_proof_before_solver(self):
+        for option,key in (("production","candidates"),("joint","production_candidates")):
+            for unit in ("g","piece"):
+                p,o,permitted=self.manufacture(unit)
+                permitted.pop("batches")
+                host=proof((1,"production_candidate",permitted))
+                e=deepcopy(permitted)
+                p[option]={key:[dict(event=e)]}
+                self.assertEqual(controlled_records(p),[(1,"production_candidate",e)])
+                self.reject(p,o)
+                e.pop("yield_limits")
+                self.reject(p,o,trusted_material_authority=host)
+                e["yield_limits"]={unit:"1000000"}
+                e["outputs"][0]["per_batch"]="1000000"
+                self.reject(p,o,trusted_material_authority=host)
+
     def test_opening_expiry_and_production_candidate_proof_detected(self):
         p,o=combined_fixture(); e=dict(lot_id="feed-a",expiry_period=1,source=actual(0))
         p["biology"]["opening_feed_expiries"]=[e];self.reject(p,o)
         self.assertIn((0,"biology_expiry",e),controlled_records(p))
-        p,o=base();candidate=event("process",inputs=[dict(id="unknown")],outputs=[])
+        p,o,candidate=self.manufacture()
+        candidate.pop("batches")
+        p["materials"]["periods"][0]["events"]=[]
         p["production"]={"candidates":[dict(event=candidate)]}
         self.assertIn((1,"production_candidate",candidate),controlled_records(p))
         self.reject(p,o)

@@ -226,8 +226,17 @@ non-purchase observed inputs require current-actual event and lot evidence.
 It also covers every direct discard, reclassification, cash hold release,
 unhold, cohort reserve reduction or adult loss in a cohort with any
 reserved adults (aggregate headcounts cannot identify the victims), and
-all direct or optimizer-candidate use of restricted C2/C3/C4/Q, living or
-unknown lots. The chronological classifier tracks newly created/transferred,
+all direct use of restricted C2/C3/C4/Q, living or unknown lots. Every
+process, including those using only C0/C1 stock, and every production or
+joint optimizer candidate must carry an exact independently prepared recipe
+record. Direct processes are `material_event`; planner candidates are
+`production_candidate` (the exact event template, before solver-selected
+batch count). Each must declare `yield_limits` for all output units and
+`yield_authority`. The existing per-batch yield checker enforces the limits
+and comparable same-unit mass/loss balance; cross-unit conversions still
+need the host's independently qualified input/output rates and units, not
+an inferred physical equivalence. Packet-provided limits alone never
+constitute authority. The chronological classifier tracks newly created/transferred,
 rejected and recurring lots; unknown identities are never presumed freely
 released. Explicit or recurring coarse harvest forecasts require an exact
 authorized rule, not an alleged observed receipt. The generated outcomes
@@ -246,3 +255,6 @@ campaign-derived projections use the independently prepared GM bridge,
 not a raw calculator result; no API here posts transactions or advances
 campaign time. The GM result includes a host-authority commitment hash when
 proof is supplied, but that hash is not a signature or deployment authority.
+
+Forecast service and sales income remain scenario assumptions in the noncanonical
+preview; they are not independently authorized posted cash receipts.
