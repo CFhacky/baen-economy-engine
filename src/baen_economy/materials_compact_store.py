@@ -93,7 +93,7 @@ def _schema_objects():
 
 def _connect(path, create=False):
     db = sqlite3.connect(path if create else path.resolve().as_uri()+"?mode=rw",
-                         uri=not create, isolation_level=None)
+                         uri=not create, isolation_level=None, timeout=5.0)
     try:
         db.execute("PRAGMA foreign_keys=ON")
         if not create:
@@ -290,24 +290,31 @@ def append(path, expected_anchor, periods, *, anchor_file=None):
     """Fast append; caller MUST supply independently retained prior anchor."""
     _hash_string(expected_anchor)
     need(type(periods) is list and 1<=len(periods)<=MAX_APPEND_PERIODS, "invalid append period count")
-    with closing(_connect(Path(path))) as db:
-        db.execute("BEGIN IMMEDIATE")
-        opening,oh,state,seq,chain,_,calc=_read(db,expected_anchor)
-        need(calc==calculator_hash(), "calculator revision changed; fast resume refused")
-        need(seq+len(periods)<=MAX_TOTAL_PERIODS, "compact journal horizon exceeded")
-        result, next_state=_segment(opening,periods,state)
-        anchor=_write_segment(db,oh,periods,result,next_state,seq,chain,calc)
-        _stage_anchor_file(anchor_file,next_state,anchor)
-        db.execute("COMMIT")
-        return _output("append",next_state,seq+len(periods),anchor,calc,result=result,authenticated=True)
+    try:
+        with closing(_connect(Path(path))) as db:
+            db.execute("BEGIN IMMEDIATE")
+            opening,oh,state,seq,chain,_,calc=_read(db,expected_anchor)
+            need(calc==calculator_hash(), "calculator revision changed; fast resume refused")
+            need(seq+len(periods)<=MAX_TOTAL_PERIODS, "compact journal horizon exceeded")
+            result, next_state=_segment(opening,periods,state)
+            anchor=_write_segment(db,oh,periods,result,next_state,seq,chain,calc)
+            _stage_anchor_file(anchor_file,next_state,anchor)
+            db.execute("COMMIT")
+            return _output("append",next_state,seq+len(periods),anchor,calc,result=result,authenticated=True)
+    except sqlite3.OperationalError as exc:
+        raise Error("compact journal append could not complete") from exc
 
 
 def _audit(db, read, expected_anchor, include_receipts, *, prefix_anchor=None):
+    return _audit_rows(db.execute("SELECT * FROM periods ORDER BY seq").fetchall(),
+                       read, expected_anchor, include_receipts, prefix_anchor=prefix_anchor)
+
+
+def _audit_rows(snapshot, read, expected_anchor, include_receipts, *, prefix_anchor=None):
     opening,oh,stored,seq,chain,anchor,calc=read
     audit_state=None
     audit_chain=_genesis(oh)
     all_periods=[]; all_rolls=[]
-    cursor=db.execute("SELECT * FROM periods ORDER BY seq")
     offset=0
     # Recovery independently recomputes the prior checkpoint in the same
     # replay, stopping a batch exactly at the externally anchored boundary.
@@ -315,7 +322,7 @@ def _audit(db, read, expected_anchor, include_receipts, *, prefix_anchor=None):
         size=AUDIT_BATCH
         if prefix_anchor is not None and offset<prefix_anchor[0]:
             size=min(size,prefix_anchor[0]-offset)
-        rows=cursor.fetchmany(size)
+        rows=snapshot[offset:offset+size]
         if not rows:
             break
         inputs=[_decode(row[2],row[3]) for row in rows]
@@ -342,9 +349,18 @@ def verify(path, expected_anchor=None, *, include_receipts=False):
     without one this verifies internal reproducibility, not external trust.
     Optional receipt export reproduces exact historical period bodies and dice.
     """
-    with closing(_connect(Path(path))) as db:
-        db.execute("BEGIN")
-        return _audit(db,_read(db,expected_anchor),expected_anchor,include_receipts)
+    try:
+        # Capture an internally consistent, anchor-authenticated immutable read
+        # snapshot under a short transaction. The long deterministic replay
+        # neither touches the live DB nor prevents a concurrent writer.
+        with closing(_connect(Path(path))) as db:
+            db.execute("BEGIN")
+            read=_read(db,expected_anchor)
+            snapshot=db.execute("SELECT * FROM periods ORDER BY seq").fetchall()
+            db.execute("COMMIT")
+        return _audit_rows(snapshot,read,expected_anchor,include_receipts)
+    except sqlite3.OperationalError as exc:
+        raise Error("compact journal audit could not capture snapshot") from exc
 
 
 def recover(path, expected_anchor, periods):

@@ -1,6 +1,6 @@
 """Input-only checks independent of prospective stock, money, or dice."""
 from .materials import (Lot, Policy, Cash, boolean, evidence, integer, label,
-                        money, need, num)
+                        money, need, num, invoice_terms, invoice_value, process_yield, unique_harvest_rules)
 
 # Validate identifiers and scalar types for every explicitly supplied event,
 # even one following a harvest or negotiation. Balance, available stock,
@@ -17,6 +17,7 @@ IDS = {
     "contract_open": ("contract_id","seller","buyer","family","unit","agreement","price_authority"),
     "contract_pay": ("contract_id","payment_receipt"), "contract_delivery": ("contract_id","lot_id","unit","delivery_receipt","quality_receipt"),
     "contract_refund": ("contract_id","refund_receipt"), "contract_close": ("contract_id",),
+    "hold_release": ("release_authority","release_receipt"),
     "expense": (), "settled_service": ("contract_id","buyer","seller"),
 }
 
@@ -63,7 +64,7 @@ def _event(e, period, owners, registry, *, recurring=False):
         q=num(e["quantity"],positive=True)
     if op=="sale":
         need(boolean(e["external"],"external") and boolean(e["accepted"],"accepted"),"only accepted external sale is earned")
-        need(money(e["collected"],"collected")==q*money(e["unit_price"],"unit price"),"accepted shipment not fully settled")
+        need(money(e["collected"],"collected")==invoice_value(q,money(e["unit_price"],"unit price"),invoice_terms(e)),"accepted shipment not fully settled")
     if op=="settled_service":
         need(label(e["seller"]) in owners and e["buyer"] not in owners,"service outside perimeter or internal")
         need(boolean(e["external"],"external") and boolean(e["accepted"],"accepted"),"service not accepted external")
@@ -72,6 +73,7 @@ def _event(e, period, owners, registry, *, recurring=False):
         batches=num(e["batches"],positive=True)
         need(batches<=num(e["batch_cap"]) and num(e["labor_per_batch"])*batches<=num(e["labor_available"]),"recipe capacity or labour exceeded")
         need(e["inputs"] and e["outputs"],"recipe requires inputs and outputs")
+        process_yield(e)
         for row in e["inputs"]:
             label(row["id"]);label(row["unit"]);num(row["per_batch"],positive=True)
         for row in e["outputs"]:
@@ -79,9 +81,11 @@ def _event(e, period, owners, registry, *, recurring=False):
             raw.update(quantity=str(q),reserved=str(q if raw["release"] in {"C3","C4","Q"} else 0))
             lot=Lot.parse(raw,period,"preview");registry.validate(lot)
             need(not lot.living and lot.flow in {"PR","FG","BY","W"},"invalid processed output")
+    if op=="hold_release": need(money(e["amount"],"hold release")>0,"empty hold release")
     if op=="contract_open":
         integer(e["due_period"],"due period",period)
-        money(str(q*money(e["unit_price"],"unit price")),"contract value")
+        from .industrial_contracts import contract_terms
+        invoice_value(q,money(e["unit_price"],"unit price"),contract_terms(e))
     if op in {"contract_pay","contract_refund"}: need(money(e["amount"])>0,"empty payment or refund")
     if op=="contract_delivery":
         accepted=num(e["accepted"]); rejected=num(e["rejected"])
@@ -126,6 +130,7 @@ def validate_materials_inputs(r):
         for e in p["events"]:
             _event(e,period,owners,registry)
             key=label(e["id"]);need(key not in seen,"duplicate receipt/event ID");seen.add(key)
+    scheduled = {p["period"]: list(p["events"]) for p in periods}
     for rule in r.get("recurring",[]):
         label(rule["id"])
         start=integer(rule["start_period"],"rule start");end=integer(rule["end_period"],"rule end")
@@ -135,3 +140,6 @@ def validate_materials_inputs(r):
         e=dict(e,lot=dict(e["lot"],id=rule["id"]+":validation"))
         if max(start,opening+1)<=min(end,opening+len(periods)):
             _event(e,max(start,opening+1),owners,registry,recurring=True)
+            for period in range(max(start,opening+1),min(end,opening+len(periods))+1):
+                scheduled[period].append(e)
+    for events in scheduled.values(): unique_harvest_rules(events)

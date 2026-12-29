@@ -26,7 +26,7 @@ def capture_state(request, period, parent_hash, lots, cash, cohorts, seen,
         "period": period, "close_hash": parent_hash, "lots": list(lots.values()),
         "cash": cash, "cohorts": cohorts, "event_ids": sorted(seen),
         "recovery_ids": sorted(recovery_seen), "purchase_documents": sorted(purchase_documents),
-        "contracts": list(contract_book.contracts.values()),
+        "contracts": [c.record() for c in contract_book.contracts.values()],
         "contract_documents": sorted(contract_book.documents),
     })
 
@@ -117,9 +117,10 @@ def restore_state(state, request, registry):
          "unsupported checkpoint contract document")
     need(type(state["contracts"]) is list, "checkpoint contracts malformed")
     for row in state["contracts"]:
-        _keys(row, {"id","seller","buyer","family","unit","quantity","unit_price","due_period",
-                    "delivered","rejected","received","refunded","cleared","closed"},
-              "unsupported checkpoint contract")
+        need(type(row) is dict, "unsupported checkpoint contract")
+        _keys({k:v for k,v in row.items() if k not in {"grade","release","invoice_rounding","rounding_authority"}},
+              {"id","seller","buyer","family","unit","quantity","unit_price","due_period",
+               "delivered","rejected","received","refunded","cleared","closed"}, "unsupported checkpoint contract")
         cid = label(row["id"])
         need(cid not in book.contracts and "contract:" + cid in seen, "lost checkpoint contract identity")
         seller, buyer = label(row["seller"]), label(row["buyer"])
@@ -134,9 +135,9 @@ def restore_state(state, request, registry):
                      num(row["quantity"], positive=True), money(row["unit_price"]),
                      integer(row["due_period"], "checkpoint due period"),
                      num(row["delivered"]), rejected, *cumulative,
-                     boolean(row["closed"], "checkpoint contract closed"))
+                     boolean(row["closed"], "checkpoint contract closed")).set_terms(row)
         need(c.delivered <= c.quantity and c.refunded <= c.received and c.advance >= ZERO
-             and c.receivable >= ZERO and c.received-c.refunded <= c.quantity*c.unit_price
+             and c.receivable >= ZERO and c.received-c.refunded <= c.value
              and (not c.closed or (c.advance == ZERO and c.receivable == ZERO)),
              "checkpoint contract balance mismatch")
         book.contracts[cid] = c

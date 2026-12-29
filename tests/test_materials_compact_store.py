@@ -50,7 +50,7 @@ class CompactStoreAcceptance(unittest.TestCase):
         return out
 
     def test_dice_recurring_cohort_and_quarantine_continuation_exact(self):
-        rule=dict(id="scheduled",start_period=1,end_period=4,event=harvest(1,"placeholder"))
+        rule=dict(id="scheduled",start_period=2,end_period=4,event=harvest(1,"placeholder"))
         r=request(month(1,[harvest(1,"first")],replay=False),
                   month(2,[event(2,"cohort_hold","hold",replay=False,cohort="colony",held=True,authorization="ward")],replay=False),
                   month(3,[event(3,"cohort_hold","release",replay=False,cohort="colony",held=False,
@@ -67,6 +67,40 @@ class CompactStoreAcceptance(unittest.TestCase):
                   month(4,[pay(4,"final","20"),event(4,"contract_close","done",
                        contract_id="order",cancel_remaining=True,cancellation_authority="cancel")]))
         self.compare(r,[1,1,1,1])
+
+    def test_explicit_contract_terms_survive_compact_checkpoint(self):
+        r=fixture(month(1,[opened(quantity="2.5",unit_price="3.33",
+                                  grade="G2",release="C1",invoice_rounding="half_even",
+                                  rounding_authority="signed-invoice"),
+                           pay(1,"advance","8.32"),delivery(1,"ship1","1.25")]),
+                  month(2,[delivery(2,"ship2","1.25")]))
+        self.compare(r,[1,1])
+
+    def test_P3_audit_replay_does_not_hold_append_lock(self):
+        from threading import Event, current_thread
+        first=store.initialize(self.path,request(month(1)))
+        started=Event(); proceed=Event()
+        original=store._segment
+        def pause_audit(*args,**kwargs):
+            if current_thread().name.startswith("audit"):
+                started.set()
+                if not proceed.wait(15):
+                    raise AssertionError("audit pause not released")
+            return original(*args,**kwargs)
+        with patch.object(store,"_segment",side_effect=pause_audit):
+            with ThreadPoolExecutor(max_workers=1,thread_name_prefix="audit") as pool:
+                future=pool.submit(store.verify,self.path,anchor(first),include_receipts=True)
+                try:
+                    self.assertTrue(started.wait(5))
+                    # No clock-dependent pause: audit is deliberately stalled
+                    # after the snapshot while a separate writer commits.
+                    second=store.append(self.path,anchor(first),[month(2)])
+                finally:
+                    proceed.set()
+                audit=future.result(timeout=10)
+        self.assertEqual(anchor(audit),anchor(first))
+        self.assertEqual(audit["historical_periods"],1)
+        self.assertEqual(store.verify(self.path,anchor(second))["historical_periods"],2)
 
     def test_replay_transformations_preserve_lots_cash_and_parent_ids(self):
         r=request(month(1,[event(1,"receipt","wire",lot=lot("w","wire","8",p=1)),

@@ -5,7 +5,7 @@ primitives. No built-in species yield, prices, population, or campaign dates.
 """
 from __future__ import annotations
 from dataclasses import dataclass, replace
-from decimal import Decimal, Context, ROUND_DOWN, localcontext
+from decimal import Decimal, Context, ROUND_DOWN, ROUND_HALF_EVEN, localcontext
 from typing import Any
 from .source_values import exact_decimal, AuthorityClass, EvidenceLayer, EvidenceReference
 from .stockflow import InventoryPosition, available_quantity
@@ -46,6 +46,72 @@ def money(x, name="money"):
     v = num(x, name)
     need(v == v.quantize(CENT), f"{name} must be exact cents")
     return v
+
+
+def invoice_terms(row):
+    """No invoice rounding is assumed; the source must specify its policy."""
+    rule = row.get("invoice_rounding")
+    if rule is None:
+        need("rounding_authority" not in row, "rounding authority without invoice policy")
+        return {}
+    need(rule == "half_even", "unsupported invoice rounding rule")
+    return {"invoice_rounding": rule, "rounding_authority": label(row.get("rounding_authority"))}
+
+
+def invoice_value(quantity, price, terms):
+    total = quantity * price
+    if terms.get("invoice_rounding") == "half_even":
+        total = total.quantize(CENT, rounding=ROUND_HALF_EVEN)
+    return money(str(total), "invoice value")
+
+
+def unique_harvest_rules(events):
+    """One planned collection schedule per cohort and period, before dice."""
+    seen = set()
+    for e in events:
+        if e["op"] == "harvest_rule":
+            cohort = label(e["cohort"])
+            need(cohort not in seen, "duplicate harvest rule for cohort in period")
+            seen.add(cohort)
+
+
+def process_yield(e):
+    """Return explicit bounds and declared losses, or flag unverified expansion.
+
+    No cross-unit equivalence can be inferred. Bounds are per-batch, and
+    qualification/limits remain source evidence supplied by the caller.
+    """
+    inputs = {}
+    outputs = {}
+    for row in e["inputs"]:
+        unit = label(row["unit"])
+        inputs[unit] = inputs.get(unit, ZERO) + num(row["per_batch"], positive=True)
+    for row in e["outputs"]:
+        unit = label(row["lot"]["unit"])
+        outputs[unit] = outputs.get(unit, ZERO) + num(row["per_batch"], positive=True)
+    shared = set(inputs) & set(outputs)
+    if "yield_limits" not in e:
+        need("yield_authority" not in e, "yield authority without limits")
+        need("losses" not in e, "loss declarations require explicit yield limits")
+        return {"warnings": ["unverified_same_unit_yield"]} if any(outputs[u] > inputs[u] for u in shared) else {}
+    label(e.get("yield_authority"))
+    limits = e["yield_limits"]
+    losses = e.get("losses", {})
+    need(type(limits) is dict and set(limits) == set(outputs), "yield limits must cover every output unit")
+    need(type(losses) is dict and set(losses) <= shared, "losses require comparable input/output units")
+    for u in outputs:
+        need(outputs[u] <= num(limits[u], "maximum per-batch yield"), "recipe yield exceeds explicit limit")
+    # For a consistently same-unit recipe, account for all input in outputs
+    # (including byproducts/waste) or an explicit loss. Mixed-unit conversions
+    # cannot imply a mass balance; their declared limits are still enforced.
+    if len(inputs) == len(outputs) == 1 and shared:
+        u = next(iter(shared))
+        need(u in losses and outputs[u] + num(losses[u], "per-batch loss") == inputs[u],
+             "same-unit recipe outputs and declared loss do not balance")
+    for u in losses:
+        need(outputs[u] + num(losses[u], "per-batch loss") <= inputs[u],
+             "declared loss plus output exceeds comparable input")
+    return {"yield_limits": limits, "losses": losses, "yield_authority": e["yield_authority"]}
 
 
 def boolean(x, name):
@@ -299,7 +365,7 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
     for i,p in enumerate(periods,1):
         period=integer(p["period"],"period"); need(period==previous_period+i,"nonconsecutive period")
         evidence(p["source"],period,mode)
-        gross=paid=ZERO
+        gross=paid=hold_released=ZERO
         ctrl=p["close"]
         protected_operating = (money(ctrl["protected_operating"],"protected operating")
                                if "protected_operating" in ctrl else None)
@@ -332,6 +398,7 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                 e["lot"]=dict(e["lot"],id=e["id"]+":lot")
                 generated.append(e)
         need(len(p["events"])+len(generated)<=10000,"period event limit exceeded")
+        unique_harvest_rules([*p["events"], *generated])
         for e,scheduled in [(e,False) for e in p["events"]]+[(e,True) for e in generated]:
             key=label(e["id"]);need(key not in seen,"duplicate receipt/event ID")
             seen.add(key); evidence(e["source"],period,mode); op=e["op"]
@@ -481,7 +548,7 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                     seen.add(contract)
                     price=money(e["unit_price"],"unit price")
                     cleared=money(e["collected"],"collected")
-                    need(cleared==q*price,"accepted shipment not fully settled")
+                    need(cleared==invoice_value(q,price,invoice_terms(e)),"accepted shipment not fully settled")
                     cut(lid,q);record(lid,-q);gross+=cleared;receipt["earned"]=cleared
                 else:
                     need(not lot.living,"living stock cannot be consumed or discarded as material")
@@ -510,6 +577,7 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                 labor[site]=(cap,used+hours)
                 parents=[]; parent_lots=[]
                 need(e["inputs"] and e["outputs"],"recipe requires inputs and outputs")
+                receipt.update(process_yield(e))
                 for inp in e["inputs"]:
                     lid=label(inp["id"]); lot=lots[lid];q=num(inp["per_batch"],positive=True)*batches
                     need(inp["unit"]==lot.unit and lot.site==site and not lot.living and lot.release not in {"C4","Q"},
@@ -521,6 +589,8 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                     raw=dict(out["lot"]);q=num(out["per_batch"],positive=True)*batches
                     raw["quantity"]=str(q);raw["reserved"]=str(q if raw["release"] in {"C3","C4","Q"} else ZERO)
                     need(not raw["living"] and raw["flow"] in {"PR","FG","BY","W"},"invalid processed output")
+                    need(not raw["renewable"] or any(l.renewable for l in parent_lots),
+                         "finite recipe inputs cannot produce renewable-labelled output")
                     need(all(raw["owner"]==l.owner and raw["site"]==l.site for l in parent_lots),
                          "process cannot change ownership or site")
                     if RANK[raw["release"]]<max(RANK[l.release] for l in parent_lots):
@@ -540,6 +610,19 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
                 cut(lid,q,protected=prior.release in {"C3","Q"});record(lid,-q)
                 lot=Lot.parse(raw,period,mode,(lid,));add(lot);record(lot.id,q)
                 receipt["paid"]=cost(e)
+            elif op=="hold_release":
+                # Only ordinary restricted cash may be released. Audit freezes
+                # require a different, independently authorized remediation.
+                label(e["release_authority"])
+                doc="hold-release:"+canonical_hash(label(e["release_receipt"]))
+                need(doc not in seen,"duplicate hold release receipt")
+                seen.add(doc)
+                amount=money(e["amount"],"hold release")
+                need(ZERO<amount<=cash.restricted-cash.audit_hold,
+                     "hold release exceeds non-audit restricted cash")
+                cash=replace(cash,free=cash.free+amount,restricted=cash.restricted-amount)
+                hold_released+=amount
+                receipt.update(released=amount,paid=cost(e))
             elif op=="contract_open":
                 cid=label(e["contract_id"])
                 need("contract:"+cid not in seen,"duplicate contract identifier")
@@ -588,6 +671,7 @@ def _run(r, *, after_close=None, _resume=None, _capture=None):
               research_spend=money(ctrl["research_spend"]),new_commitment=money(ctrl["new_commitment"]),
               named_profit=money(ctrl["named_profit"]),controller_pass=boolean(ctrl["controller_pass"],"controller"),
               protected_operating=protected_operating)
+        if hold_released: fin["hold_released"]=hold_released
         state={"lots":list(lots.values()),"cohorts":cohorts.copy(),"cash":cash}
         if contract_book.contracts:
             state["contracts"]=contract_book.snapshot(period)
